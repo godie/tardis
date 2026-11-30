@@ -18,10 +18,19 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 
 use crate::config;
+use crate::http_body::read_capped_body;
 
 /// OpenAI-compatible transcription endpoint suffix. Server base URL
 /// + this string is what [`build_transcription_url`] joins.
 const TRANSCRIPTION_PATH: &str = "/v1/audio/transcriptions";
+
+/// Largest response body accepted, in bytes.
+///
+/// One utterance's transcript is a few KB. The cap stops a broken
+/// server or a proxy error page from buffering megabytes in the capture
+/// thread; the response is refused, not parsed. Matches the LLM client's
+/// [`crate::processor::llm::MAX_RESPONSE_BYTES`].
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Pure helper: build the canonical transcription URL from a server
 /// base. Trims any number of trailing `/` so the result never
@@ -210,14 +219,13 @@ impl LocalWhisperClient {
         })?;
 
         let status = response.status();
+        let body = read_capped_body(response, MAX_RESPONSE_BYTES);
         if !status.is_success() {
-            // Keep the status: it is the actionable fact even when the
-            // body read times out or fails.
-            let detail = match response.text() {
-                Ok(body) => body,
-                Err(err) if err.is_timeout() => {
-                    format!("<{}>", request_timeout_error(url, timeout, audio_ms))
-                }
+            // A failed status is the actionable fact, and the Tauri error
+            // classifier keys on "returned status". Keep it even when the
+            // error body itself is unreadable or over the cap.
+            let detail = match &body {
+                Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
                 Err(err) => format!("<unreadable response body: {err}>"),
             };
             return Err(anyhow!(
@@ -227,14 +235,26 @@ impl LocalWhisperClient {
                 detail
             ));
         }
-
-        response.json::<serde_json::Value>().map_err(|err| {
-            if err.is_timeout() {
+        // The request timeout also covers the body read, so a stalled
+        // body reports the same deadline message as a stalled head.
+        let body = body.map_err(|err| {
+            let timed_out = err.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    io.kind() == std::io::ErrorKind::TimedOut
+                        || io
+                            .get_ref()
+                            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+                            .is_some_and(reqwest::Error::is_timeout)
+                })
+            });
+            if timed_out {
                 request_timeout_error(url, timeout, audio_ms)
             } else {
-                anyhow::Error::new(err).context(format!("parsing JSON response from {url}"))
+                err.context(format!("reading response body from {url}"))
             }
-        })
+        })?;
+
+        serde_json::from_slice(&body).with_context(|| format!("parsing JSON response from {}", url))
     }
 }
 
