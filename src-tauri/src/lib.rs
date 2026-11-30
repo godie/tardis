@@ -433,7 +433,8 @@ fn start_live_transcription(
 /// It does not abort a transcription request already in flight, so a
 /// Stop during one waits for that response, bounded by the provider
 /// timeout for that utterance's audio length. No new utterance starts
-/// after the flag flips.
+/// after the flag flips. Start is refused for that same window, because
+/// the phase stays [`SessionPhase::Stopping`] until the worker exits.
 ///
 /// **Keeps the session slot taken.** The worker is still tearing down
 /// CPAL resources when `stop` returns, so the phase moves to
