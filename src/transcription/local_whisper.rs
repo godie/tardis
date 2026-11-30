@@ -201,7 +201,7 @@ impl LocalWhisperClient {
 
         let response = client.post(url).multipart(form).send().map_err(|err| {
             if err.is_timeout() {
-                request_timeout_error(url, timeout, audio_ms)
+                request_timeout_error(url, "did not answer", timeout, audio_ms)
             } else if err.is_connect() {
                 // Docker is only the likely cause when the connection
                 // itself failed. DNS, TLS and multipart errors get the
@@ -248,7 +248,7 @@ impl LocalWhisperClient {
                 })
             });
             if timed_out {
-                request_timeout_error(url, timeout, audio_ms)
+                request_timeout_error(url, "did not finish the response body", timeout, audio_ms)
             } else {
                 err.context(format!("reading response body from {url}"))
             }
@@ -258,15 +258,21 @@ impl LocalWhisperClient {
     }
 }
 
-/// One message for every timeout, whether the server stalled before
-/// responding or partway through the body.
-fn request_timeout_error(url: &str, timeout: Duration, audio_ms: u64) -> anyhow::Error {
+/// The timeout message for one stage of the request. `stage` names what
+/// ran out of time, so a body stall is not reported as silence.
+fn request_timeout_error(
+    url: &str,
+    stage: &str,
+    timeout: Duration,
+    audio_ms: u64,
+) -> anyhow::Error {
     anyhow!(
-        "local faster-whisper server at {} did not answer within {} s; \
+        "local faster-whisper server at {} {} within {} s; \
          the deadline covers {} ms of audio at the documented {}x \
          worst-case CPU speed plus a {} s margin",
         url,
-        timeout.as_secs(),
+        stage,
+        timeout.as_secs_f64(),
         audio_ms,
         config::LOCAL_WHISPER_CPU_SPEED_FACTOR,
         config::LOCAL_WHISPER_TIMEOUT_MARGIN_SECS,
@@ -556,9 +562,12 @@ mod tests {
             .expect_err("a stalled body must produce a timeout error");
         let _ = std::fs::remove_file(&path);
 
+        // The server did answer: it sent 200 and stopped mid-body, so the
+        // message must not claim silence.
+        let message = err.to_string();
         assert!(
-            err.to_string().contains("did not answer within"),
-            "error should name the timeout, got: {err}"
+            message.contains("did not finish the response body within 0.1 s"),
+            "error should name the stalled stage and sub-second deadline, got: {message}"
         );
         server.join().expect("server thread");
     }
