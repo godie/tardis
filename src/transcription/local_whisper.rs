@@ -393,6 +393,38 @@ mod tests {
         writer.finalize().expect("finalize test WAV");
     }
 
+    /// Write a minimal 44-byte WAV whose header claims a zero sample
+    /// rate. `hound` cannot author one, and the guard exists for exactly
+    /// this corrupt header.
+    fn write_zero_rate_wav(path: &std::path::Path) {
+        let mut header = Vec::with_capacity(44);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&36u32.to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        header.extend_from_slice(&1u16.to_le_bytes()); // mono
+        header.extend_from_slice(&0u32.to_le_bytes()); // sample rate
+        header.extend_from_slice(&0u32.to_le_bytes()); // byte rate
+        header.extend_from_slice(&2u16.to_le_bytes()); // block align
+        header.extend_from_slice(&16u16.to_le_bytes()); // bits
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(path, header).expect("write zero-rate WAV");
+    }
+
+    #[test]
+    fn a_zero_sample_rate_header_is_refused_instead_of_divided_by() {
+        let path = stub_wav_path("zero_rate");
+        write_zero_rate_wav(&path);
+        let err = wav_duration_ms(&path).expect_err("a zero sample rate must be refused");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            err.to_string().contains("zero sample rate"),
+            "error should name the corrupt header, got: {err}"
+        );
+    }
+
     #[test]
     fn wav_duration_reads_milliseconds_from_the_header() {
         let path = stub_wav_path("duration");
