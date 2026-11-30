@@ -230,15 +230,6 @@ impl Drop for SessionCleanupGuard {
     }
 }
 
-/// Private session history file under the OS per-user app-data directory.
-///
-/// The Tauri bundle identifier owns the directory, and
-/// [`tardis::private_fs::create_private_dir`] makes it `0700` before the
-/// first record is written.
-pub(crate) fn history_path(app_data_dir: &Path) -> PathBuf {
-    app_data_dir.join("history.jsonl")
-}
-
 /// Restrict a history file written by a release that stored it at
 /// `output/history.jsonl` relative to the working directory.
 ///
@@ -260,6 +251,28 @@ fn restrict_legacy_history(working_dir: &Path) -> std::io::Result<Option<PathBuf
     Ok(Some(path))
 }
 
+/// Where the desktop shell writes the artefacts a live session produces.
+///
+/// Both paths sit under the OS per-user app-data directory Tauri resolves
+/// from the bundle identifier, so a packaged app never depends on its
+/// working directory. The CLI keeps its relative `output/...` paths: a
+/// developer checkout is writable by definition. The history writer keeps
+/// the directory `0700`, and the runner creates `live_chunks` the same way,
+/// so the history and the WAVs stay owner-only.
+#[derive(Debug)]
+pub(crate) struct SessionPaths {
+    pub(crate) live_chunks_dir: PathBuf,
+    pub(crate) history_path: PathBuf,
+}
+
+/// Resolve one live session's writable paths from the app-data directory.
+pub(crate) fn session_paths(app_data_dir: &Path) -> SessionPaths {
+    SessionPaths {
+        live_chunks_dir: app_data_dir.join("live_chunks"),
+        history_path: app_data_dir.join("history.jsonl"),
+    }
+}
+
 /// Persist one backend event, keep the session phase in step, then emit it
 /// to the frontend.
 ///
@@ -272,7 +285,7 @@ fn restrict_legacy_history(working_dir: &Path) -> std::io::Result<Option<PathBuf
 /// purpose: [`append_history`] reports its own failures and must not swallow
 /// the event, and an emit failure on the worker thread has no recovery path.
 ///
-/// `history_path` comes from [`history_path`] and never points inside the
+/// `history_path` comes from [`session_paths`] and never points inside the
 /// working directory: a packaged app can start anywhere.
 fn emit_app_event(
     app: &tauri::AppHandle,
@@ -357,8 +370,13 @@ fn worker_exit_events(error: Option<String>) -> Vec<tardis::app::events::AppEven
 /// any state mutation, so an unknown provider does **not** take the
 /// session slot and strand the app in an unrecoverable state.
 ///
-/// **History location:** the history file lives under the OS per-user
-/// app-data directory and is created owner-only (see [`history_path`]), so
+/// **File paths:** per-utterance WAVs and the session history are written
+/// under the OS per-user app-data directory, resolved before the slot is
+/// taken (see [`session_paths`]). A packaged app launched from a read-only
+/// or unrelated working directory therefore never fails creating them.
+///
+/// **History privacy:** the app-data directory is created `0700` before the
+/// slot is taken, and the history writer keeps the file `0600`, so
 /// transcripts never depend on the working directory or the umask.
 #[tauri::command]
 fn start_live_transcription(
@@ -378,9 +396,11 @@ fn start_live_transcription(
         tardis::app::config::normalize_runtime_config(config.unwrap_or_default());
     tardis::app::config::validate_runtime_config(&config).map_err(|e| e.to_string())?;
 
-    // 1b. Resolve and lock down the history directory before taking the
-    //     slot: a session that cannot keep its transcripts private must
-    //     not start listening.
+    // 1b. Resolve and lock down the per-user app-data directory before
+    //     taking the slot. A packaged app can run from a read-only or
+    //     unrelated working directory, so nothing the session writes may be
+    //     relative to it, and a session that cannot keep its transcripts
+    //     private must not start listening.
     let app_data_dir = app
         .path()
         .app_data_dir()
@@ -391,7 +411,7 @@ fn start_live_transcription(
             app_data_dir.display()
         )
     })?;
-    let history_path = history_path(&app_data_dir);
+    let paths = session_paths(&app_data_dir);
 
     // 1c. A history file written by an older release sits at
     //     `output/history.jsonl` under the directory that run used. The old
@@ -429,8 +449,9 @@ fn start_live_transcription(
     let session_for_cleanup = Arc::clone(&session);
     let session_for_events = Arc::clone(&session);
     let session_for_exit = Arc::clone(&session);
-    let history_for_events = history_path.clone();
-    let history_for_exit = history_path;
+    let live_chunks_dir = paths.live_chunks_dir;
+    let history_for_events = paths.history_path.clone();
+    let history_for_exit = paths.history_path;
 
     // We use `Builder::spawn` (rather than `std::thread::spawn`)
     // because `Builder::spawn` returns `io::Result<JoinHandle<T>>`,
@@ -454,6 +475,7 @@ fn start_live_transcription(
 
             let result = tardis::transcription::live_local::run_live_local_transcription_with_config_and_events(
                 config_clone,
+                &live_chunks_dir,
                 None, // None => run until stop signal is set
                 Some(stop_clone),
                 move |event| {
@@ -506,6 +528,13 @@ fn start_live_transcription(
 /// The take and the [`SessionInput::StopAccepted`] transition are one
 /// [`LiveSessionState::accept_stop`] call, so a stop cannot be split by a
 /// worker exit and a new Start and land on the next session.
+///
+/// **Cancellation semantics:** the flag is polled between utterances.
+/// It does not abort a transcription request already in flight, so a
+/// Stop during one waits for that response, bounded by the provider
+/// timeout for that utterance's audio length. No new utterance starts
+/// after the flag flips. Start is refused for that same window, because
+/// the phase stays [`SessionPhase::Stopping`] until the worker exits.
 ///
 /// **Keeps the session slot taken.** The worker is still tearing down
 /// CPAL resources when `stop` returns, so the phase moves to
@@ -768,6 +797,11 @@ pub fn normalize_local_transcription_error(error: &str) -> String {
 /// [`tardis::config::LOCAL_WHISPER_*`] constants inside
 /// [`ProviderKind::build`] for `local-whisper`.
 ///
+/// The provider request can run for minutes on a CPU model, so the
+/// command is `async` and runs the blocking client on Tauri's existing
+/// blocking pool. A synchronous command would hold the window's main
+/// thread for the whole request.
+///
 /// This is **file-based only**: no CPAL microphone capture is
 /// started from the UI. The `start_mock_listening` /
 /// `stop_mock_listening` commands remain a separate, mock-only
@@ -778,13 +812,17 @@ pub fn normalize_local_transcription_error(error: &str) -> String {
 /// original error string in parentheses for diagnosing Docker /
 /// format / server issues.
 #[tauri::command]
-fn transcribe_wav_file_local(file_path: String) -> Result<String, String> {
+async fn transcribe_wav_file_local(file_path: String) -> Result<String, String> {
     let valid_path = validate_wav_path_input(&file_path)?;
-    let provider = tardis::transcription::build_provider("local-whisper")
-        .map_err(|e| normalize_local_transcription_error(&e.to_string()))?;
-    provider
-        .transcribe(&valid_path)
-        .map_err(|e| normalize_local_transcription_error(&e.to_string()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let provider = tardis::transcription::build_provider("local-whisper")
+            .map_err(|e| normalize_local_transcription_error(&e.to_string()))?;
+        provider
+            .transcribe(&valid_path)
+            .map_err(|e| normalize_local_transcription_error(&e.to_string()))
+    })
+    .await
+    .map_err(|e| format!("file transcription task failed: {e}"))?
 }
 
 /// Current wall-clock time as Unix epoch milliseconds.
@@ -875,7 +913,7 @@ fn repair_partial_tail(file: &mut std::fs::File) -> std::io::Result<()> {
 /// session continues. Empty text is skipped rather than padded into the
 /// file, and every other event kind is ignored.
 ///
-/// `path` is the private per-user history file resolved by [`history_path`],
+/// `path` is the private per-user history file resolved by [`session_paths`],
 /// never a working-directory relative path.
 fn append_history(event: &tardis::app::events::AppEvent, path: &std::path::Path) {
     use tardis::app::events::AppEvent;
@@ -1048,6 +1086,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_paths_live_under_the_app_data_dir() {
+        let base = Path::new("/tmp/tardis-app-data");
+        let paths = session_paths(base);
+        assert_eq!(paths.live_chunks_dir, base.join("live_chunks"));
+        assert_eq!(paths.history_path, base.join("history.jsonl"));
+    }
 
     #[test]
     fn panic_log_sits_next_to_runtime_json() {
@@ -1227,12 +1273,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn history_path_lives_under_the_app_data_dir() {
-        let base = Path::new("/tmp/tardis-app-data");
-        assert_eq!(history_path(base), base.join("history.jsonl"));
-    }
-
     #[cfg(unix)]
     #[test]
     fn append_record_to_creates_owner_only_history() {
@@ -1242,7 +1282,7 @@ mod tests {
             "tardis-history-mode-{}",
             std::process::id()
         ));
-        let path = history_path(&dir);
+        let path = session_paths(&dir).history_path;
         let _ = std::fs::remove_dir_all(&dir);
 
         append_record_to(&path, "{\"text\":\"one\"}\n").expect("append");

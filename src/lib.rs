@@ -17,6 +17,7 @@
 pub mod app;
 pub mod audio;
 pub mod config;
+pub mod http_body;
 pub mod private_fs;
 pub mod processor;
 pub mod synthesis;
