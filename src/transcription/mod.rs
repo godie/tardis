@@ -25,8 +25,26 @@ pub mod mock;
 pub mod mock_local;
 pub mod pipeline;
 pub mod transcriber;
+#[doc(hidden)]
+pub mod whisper_worker;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
+
+/// Stop signal for a live session and the executable that handles
+/// [`whisper_worker::maybe_run`] before its normal startup.
+pub struct LiveStop<'a> {
+    pub signal: &'a AtomicBool,
+    pub worker_exe: &'a Path,
+}
+
+impl LiveStop<'_> {
+    pub(super) fn requested(&self) -> bool {
+        self.signal.load(Ordering::Relaxed)
+    }
+}
 
 /// Provider-agnostic local transcription contract.
 ///
@@ -58,6 +76,16 @@ pub trait LocalTranscriptionProvider {
     /// call. Callers (CLI, pipelines, future hot-paths) depend only
     /// on this trait: file in, text out.
     fn transcribe(&self, file_path: &str) -> Result<String>;
+
+    /// Transcribe a live utterance. `Ok(None)` means Stop cancelled it,
+    /// distinct from a successful empty transcript or a provider failure.
+    /// The default checks Stop before calling a synchronous provider.
+    fn transcribe_live(&self, file_path: &str, stop: &LiveStop<'_>) -> Result<Option<String>> {
+        if stop.requested() {
+            return Ok(None);
+        }
+        self.transcribe(file_path).map(Some)
+    }
 }
 
 // ===== Provider dispatch =================================================
