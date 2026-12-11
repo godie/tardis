@@ -51,6 +51,9 @@ use anyhow::{Context, Result, anyhow};
 use cpal::traits::StreamTrait;
 
 fn main() -> Result<()> {
+    if let Some(result) = transcription::whisper_worker::maybe_run() {
+        return result;
+    }
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         None | Some("devices") => run_devices(),

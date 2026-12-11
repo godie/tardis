@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager};
 use tardis::app::session_phase::{IllegalTransition, SessionInput, SessionPhase};
+use tardis::transcription::LiveStop;
 
 const SESSION_ALREADY_RUNNING_ERR: &str =
     "A live transcription session is already running. Stop it first.";
@@ -411,6 +412,8 @@ fn start_live_transcription(
         )
     })?;
     let paths = session_paths(&app_data_dir);
+    let worker_exe = std::env::current_exe()
+        .map_err(|e| format!("Could not locate the live transcription worker: {e}"))?;
 
     // 1c. A history file written by an older release sits at
     //     `output/history.jsonl` under the directory that run used. The old
@@ -476,7 +479,10 @@ fn start_live_transcription(
                 config_clone,
                 &live_chunks_dir,
                 None, // None => run until stop signal is set
-                Some(stop_clone),
+                Some(LiveStop {
+                    signal: &stop_clone,
+                    worker_exe: &worker_exe,
+                }),
                 move |event| {
                     emit_app_event(
                         &app_clone,
@@ -528,12 +534,11 @@ fn start_live_transcription(
 /// [`LiveSessionState::accept_stop`] call, so a stop cannot be split by a
 /// worker exit and a new Start and land on the next session.
 ///
-/// **Cancellation semantics:** the flag is polled between utterances.
-/// It does not abort a transcription request already in flight, so a
-/// Stop during one waits for that response, bounded by the provider
-/// timeout for that utterance's audio length. No new utterance starts
-/// after the flag flips. Start is refused for that same window, because
-/// the phase stays [`SessionPhase::Stopping`] until the worker exits.
+/// **Cancellation semantics:** Stop discards pending audio and terminates
+/// the child handling an in-flight `local-whisper` request. This closes
+/// the client connection without waiting for the transcription deadline;
+/// the server may still finish inference. Processing, synthesis and
+/// playback already in progress are not cancelled by this flag.
 ///
 /// **Keeps the session slot taken.** The worker is still tearing down
 /// CPAL resources when `stop` returns, so the phase moves to

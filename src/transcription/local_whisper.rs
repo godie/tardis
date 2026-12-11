@@ -293,6 +293,14 @@ impl crate::transcription::LocalTranscriptionProvider for LocalWhisperClient {
         // interchangeability for future providers.
         self.transcribe_wav_file(file_path)
     }
+
+    fn transcribe_live(
+        &self,
+        file_path: &str,
+        stop: &super::LiveStop<'_>,
+    ) -> Result<Option<String>> {
+        super::whisper_worker::transcribe(stop.worker_exe, self, file_path, stop.signal)
+    }
 }
 
 // ===== Unit tests ========================================================

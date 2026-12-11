@@ -38,8 +38,6 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,8 +62,7 @@ use crate::private_fs;
 use crate::processor::build_processor;
 use crate::processor::processor::{ProcessMode, Processor};
 use crate::synthesis::{AudioChunk, Speech, Synthesizer, build_synthesizer, chunk_duration_ms};
-use crate::transcription;
-use crate::transcription::LocalTranscriptionProvider;
+use crate::transcription::{self, LiveStop, LocalTranscriptionProvider};
 
 // ===== Pure helpers (unit-tested) ========================================
 
@@ -116,14 +113,7 @@ pub enum StopCause {
     /// The CLI timer ran out: flush the last turn.
     TimerExpired,
     /// The user pressed Stop (or the shell shut the session down): drop it.
-    /// One more transcription + model request after cancellation would make
-    /// shutdown take another full timeout for audio the user just stopped.
-    ///
-    /// The flag is polled between utterances and cannot cancel an HTTP
-    /// request already in flight. A Stop during transcription therefore
-    /// waits for that request to finish, bounded by the provider timeout
-    /// for that utterance's audio length; no new utterance starts
-    /// afterwards.
+    /// Do not start another request after cancelling the in-flight one.
     StopSignal,
 }
 
@@ -184,11 +174,9 @@ pub fn stop_flush(
 ///   existing CLI / Tauri contract) so a long-running Tauri
 ///   session can pass `None` while a finite CLI smoke test
 ///   passes `Some(10)`.
-/// * `should_stop` — optional shared stop flag. When `Some`,
-///   the loop checks this flag each tick and exits cleanly
-///   when it becomes `true`. When `None`, the loop exits via
-///   the elapsed-time check (which is itself gated by
-///   `seconds`).
+/// * `should_stop` — optional stop signal and Whisper worker executable.
+///   The flag stops capture and cancels an in-flight Whisper request.
+///   Without it, the loop exits via the elapsed-time check.
 /// * `on_event` — callback invoked for every [`AppEvent`] the
 ///   runner produces (`StatusChanged`, `Transcript`,
 ///   `Translation`, `Speech`, `Error`). Must be `Send + Sync + 'static`
@@ -205,7 +193,7 @@ pub fn run_live_local_transcription_with_config_and_events<F>(
     config: AppRuntimeConfig,
     output_dir: &Path,
     seconds: Option<u64>,
-    should_stop: Option<Arc<AtomicBool>>,
+    should_stop: Option<LiveStop<'_>>,
     on_event: F,
 ) -> Result<()>
 where
@@ -380,7 +368,7 @@ where
     // Duration of one drained/captured frame batch, for the gate's tail.
     let captured_ms = chunk_size as u64 * 1_000 / (sample_rate as u64 * channels as u64);
     let target_lang = config.target_language.clone();
-    let has_stop_signal = should_stop.is_some();
+    let stop_requested = || should_stop.as_ref().is_some_and(LiveStop::requested);
 
     // Playback plumbing and the per-utterance stages are grouped so the loop
     // can flush an utterance both mid-session and at teardown without
@@ -397,6 +385,7 @@ where
     };
     let stages = UtteranceStages {
         provider: provider.as_ref(),
+        should_stop: should_stop.as_ref(),
         provider_name: &provider_name,
         processor: processor.as_ref(),
         process_mode: &process_mode,
@@ -416,14 +405,8 @@ where
         // can break the loop; when `should_stop` is `Some`, the
         // time path is bypassed so a long-running Tauri session
         // with both parameters exits exclusively on the stop flag.
-        if !has_stop_signal
-            && let Some(d) = total_duration
-            && start.elapsed() >= d
-        {
-            break;
-        }
-        if let Some(ref flag) = should_stop
-            && flag.load(Ordering::Relaxed)
+        if stop_requested()
+            || (should_stop.is_none() && total_duration.is_some_and(|d| start.elapsed() >= d))
         {
             break;
         }
@@ -431,6 +414,9 @@ where
         thread::sleep(tick);
 
         while let Some(samples) = mic.next_chunk(chunk_size) {
+            if stop_requested() {
+                break;
+            }
             let avg_volume = calculate_average_volume(&samples);
             let is_speech = should_transcribe_chunk(avg_volume, threshold);
 
@@ -461,9 +447,7 @@ where
                     // Stop was pressed while this utterance was queued: do
                     // not start another (possibly slow) model request after
                     // cancellation. The audio is dropped, not flushed.
-                    if let Some(ref flag) = should_stop
-                        && flag.load(Ordering::Relaxed)
-                    {
+                    if stop_requested() {
                         pending_samples.clear();
                         break;
                     }
@@ -484,9 +468,7 @@ where
     // last turn so it is not silently dropped; an explicit Stop drops it,
     // because the user asked the session to end and a queued utterance
     // would make shutdown wait for another full model timeout.
-    let stop_cause = if let Some(ref flag) = should_stop
-        && flag.load(Ordering::Relaxed)
-    {
+    let stop_cause = if stop_requested() {
         StopCause::StopSignal
     } else {
         StopCause::TimerExpired
@@ -593,6 +575,7 @@ impl Speaker<'_> {
 /// the sequence.
 struct UtteranceStages<'a, F> {
     provider: &'a dyn LocalTranscriptionProvider,
+    should_stop: Option<&'a LiveStop<'a>>,
     provider_name: &'a str,
     processor: &'a dyn Processor,
     process_mode: &'a ProcessMode,
@@ -667,8 +650,18 @@ where
         speaker: &mut Speaker<'_>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
-        match self.provider.transcribe(&wav_path_str) {
-            Ok(text) => {
+        let result = match self.should_stop {
+            Some(stop) => self.provider.transcribe_live(&wav_path_str, stop),
+            None => self.provider.transcribe(&wav_path_str).map(Some),
+        };
+        // Stop may race with a reply already in the pipe. Do not start
+        // downstream work or report a provider error for a discarded turn.
+        if self.should_stop.is_some_and(LiveStop::requested) {
+            return false;
+        }
+        match result {
+            Ok(None) => false,
+            Ok(Some(text)) => {
                 (self.on_event)(build_transcript_event(
                     utterance_index,
                     text.clone(),
