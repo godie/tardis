@@ -13,6 +13,11 @@
 //! permissions. It counts rather than records because an
 //! indefinite session would otherwise hold every rendered sample in memory.
 //!
+//! [`AppMode::Notes`] stops after the transcript. That session does not
+//! build a processor or a synthesizer and does not open an output device.
+//! [`run_notes_file`] runs the same stop-after-transcript path on one WAV
+//! when the machine has no microphone.
+//!
 //! This is **not** true streaming: it is utterance-by-utterance live
 //! transcription via temporary WAV files. The default provider is
 //! `mock-local` so the command works without Docker; pass
@@ -37,11 +42,9 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
@@ -64,8 +67,7 @@ use crate::private_fs;
 use crate::processor::build_processor;
 use crate::processor::processor::{Output, ProcessMode, Processor};
 use crate::synthesis::{AudioChunk, Speech, Synthesizer, build_synthesizer, chunk_duration_ms};
-use crate::transcription;
-use crate::transcription::LocalTranscriptionProvider;
+use crate::transcription::{self, LiveStop, LocalTranscriptionProvider};
 
 // ===== Pure helpers (unit-tested) ========================================
 
@@ -109,7 +111,9 @@ fn output_may_be_synthesized(mode: &ProcessMode, output: &Output) -> bool {
 /// opened and a missing output device cannot stop the session before the
 /// first transcript. Translate is the only mode that reaches the speakers.
 fn playback_can_occur(mode: &AppMode, dry_run: bool) -> bool {
-    !dry_run && !matches!(mode, AppMode::Respond { .. })
+    // Translate is the only mode that reaches the speakers. Respond stays
+    // on screen until a host can approve a reply. Notes never plays.
+    !dry_run && matches!(mode, AppMode::Translate)
 }
 
 /// Synthesize an output only after the fail-closed gate allows it.
@@ -161,14 +165,7 @@ pub enum StopCause {
     /// The CLI timer ran out: flush the last turn.
     TimerExpired,
     /// The user pressed Stop (or the shell shut the session down): drop it.
-    /// One more transcription + model request after cancellation would make
-    /// shutdown take another full timeout for audio the user just stopped.
-    ///
-    /// The flag is polled between utterances and cannot cancel an HTTP
-    /// request already in flight. A Stop during transcription therefore
-    /// waits for that request to finish, bounded by the provider timeout
-    /// for that utterance's audio length; no new utterance starts
-    /// afterwards.
+    /// Do not start another request after cancelling the in-flight one.
     StopSignal,
 }
 
@@ -201,6 +198,120 @@ pub fn stop_flush(
     }
 }
 
+/// The process call for this session, or `None` when the mode stops
+/// after transcription.
+///
+/// Notes has no process stage, so the runner uses `None` as the signal
+/// to skip building a processor, a synthesizer, and an output device.
+fn process_mode_for(config: &AppRuntimeConfig) -> Option<ProcessMode> {
+    match &config.mode {
+        AppMode::Notes => None,
+        AppMode::Translate => Some(ProcessMode::Translate {
+            source_language: config.source_language.clone(),
+            target_language: config.target_language.clone(),
+        }),
+        AppMode::Respond { policy } => Some(ProcessMode::Respond {
+            source_language: config.source_language.clone(),
+            target_language: config.target_language.clone(),
+            policy: policy.clone(),
+        }),
+    }
+}
+
+/// Sample rate and channel count `--file` accepts.
+///
+/// Live capture keeps the device rate. This path does not: it hands the
+/// file to the provider as-is. The offline speech WAVs this crate writes
+/// (`write_chunk_wav` in the notes tests, the mock synthesizer) are
+/// 16 kHz mono 16-bit PCM. Playback resampling
+/// ([`crate::synthesis::local_http::resample_linear`],
+/// `audio::player::adapt_chunk_to_device`) adapts TTS to an output
+/// device, not a transcription input, so a notes file is checked
+/// against that format instead of being converted.
+const NOTES_FILE_RATE_HZ: u32 = 16_000;
+const NOTES_FILE_CHANNELS: u16 = 1;
+
+/// Duration of a notes WAV, after rejecting anything that is not
+/// 16 kHz mono 16-bit PCM. The error names the file's rate and channel
+/// count next to the expected ones.
+fn notes_wav_duration_ms(path: &Path) -> Result<u64> {
+    let reader = hound::WavReader::open(path)
+        .with_context(|| format!("{} is not a readable WAV", path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate != NOTES_FILE_RATE_HZ
+        || spec.channels != NOTES_FILE_CHANNELS
+        || spec.bits_per_sample != crate::config::WAV_BITS_PER_SAMPLE
+        || spec.sample_format != hound::SampleFormat::Int
+    {
+        anyhow::bail!(
+            "{} is {} Hz, {} ch, {}-bit {:?}; --file expects {} Hz, {} ch, {}-bit int",
+            path.display(),
+            spec.sample_rate,
+            spec.channels,
+            spec.bits_per_sample,
+            spec.sample_format,
+            NOTES_FILE_RATE_HZ,
+            NOTES_FILE_CHANNELS,
+            crate::config::WAV_BITS_PER_SAMPLE,
+        );
+    }
+    Ok(u64::from(reader.duration()) * 1_000 / u64::from(spec.sample_rate))
+}
+
+/// A notes session keeps its WAVs. Each session gets its own directory
+/// under `parent`, so the next run cannot overwrite `live_utterance_001.wav`
+/// or leave a longer previous run mixed in with the new files.
+fn notes_session_dir(parent: &Path) -> Result<PathBuf> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for suffix in 1..10_000 {
+        let name = if suffix == 1 {
+            format!("session-{millis}")
+        } else {
+            format!("session-{millis}-{suffix}")
+        };
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                private_fs::create_private_dir(&path).with_context(|| {
+                    format!("prepare private notes session dir {}", path.display())
+                })?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("create notes session dir {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "could not create a notes session directory under {}",
+        parent.display()
+    )
+}
+
+/// Whether this capture tick should leave the loop.
+///
+/// A stop flag and a finite window are both real exits. The flag used
+/// to disable the window, so a CLI that passed both would run until
+/// Ctrl-C and ignore its own timer.
+/// How a session that is ending should treat the open utterance.
+///
+/// Translate and respond drop it on an explicit stop so shutdown does
+/// not start another model request. Notes has no model request; the
+/// open audio is the note, so an interrupt flushes it the way the
+/// timer does.
+fn stop_cause_for(stop_requested: bool, transcript_only: bool) -> StopCause {
+    if stop_requested && !transcript_only {
+        StopCause::StopSignal
+    } else {
+        StopCause::TimerExpired
+    }
+}
+
 // ===== CPAL-driven runner ================================================
 
 /// Run live chunk-by-chunk local transcription, routing each
@@ -225,15 +336,13 @@ pub fn stop_flush(
 /// * `seconds` — total capture window, in seconds. `Some(n)`
 ///   means "exit after `n` seconds if no stop signal arrives
 ///   sooner." `None` means "run until `should_stop` is set."
-///   When `should_stop` is `Some`, the timer is bypassed (the
-///   existing CLI / Tauri contract) so a long-running Tauri
-///   session can pass `None` while a finite CLI smoke test
-///   passes `Some(10)`.
-/// * `should_stop` — optional shared stop flag. When `Some`,
-///   the loop checks this flag each tick and exits cleanly
-///   when it becomes `true`. When `None`, the loop exits via
-///   the elapsed-time check (which is itself gated by
-///   `seconds`).
+///   A flag does not cancel a finite window: the Tauri shell passes
+///   `None` and a flag, the CLI passes `Some(10)` and a Ctrl-C
+///   flag, and whichever comes first ends the session.
+/// * `should_stop` — optional stop signal and Whisper worker executable.
+///   The flag stops capture and cancels an in-flight Whisper request
+///   by killing that worker. Without it, the loop exits via the
+///   elapsed-time check.
 /// * `on_event` — callback invoked for every [`AppEvent`] the
 ///   runner produces (`StatusChanged`, `Transcript`,
 ///   `Translation`, `Speech`, `Error`). Must be `Send + Sync + 'static`
@@ -250,7 +359,7 @@ pub fn run_live_local_transcription_with_config_and_events<F>(
     config: AppRuntimeConfig,
     output_dir: &Path,
     seconds: Option<u64>,
-    should_stop: Option<Arc<AtomicBool>>,
+    should_stop: Option<LiveStop<'_>>,
     on_event: F,
 ) -> Result<()>
 where
@@ -271,60 +380,70 @@ where
 
     let provider = transcription::build_provider(&provider_name)?;
     println!("provider: {}", provider.name());
-    println!("processor: {}", config.processor_provider);
-    // Build every stage that can fail *before* the session announces
-    // Listening: a processor that cannot be constructed (bad LLM client,
-    // future provider config) must not leave the shell in a listening
-    // state it never gets out of.
-    let processor = build_processor(&config.processor_provider)?;
-    // The synthesizer is selected by the same dispatch the other stages
-    // use; "piper" only wires an HTTP client here, the server is
-    // contacted on the first utterance, where a failure becomes an
-    // error event and the session keeps running.
-    let synthesizer = build_synthesizer(&config.synthesizer_provider)?;
-
-    // The real player is CPAL glue and can fail on a machine with no
-    // output device, so like every stage that can fail it is built
-    // before the session announces Listening.
-    println!("synthesizer: {}", config.synthesizer_provider);
+    // Notes stops after the transcript, so it must not build a processor,
+    // a synthesizer, or an output device. The other modes still build
+    // every stage that can fail before the session announces Listening:
+    // a processor that cannot be constructed must not leave the shell
+    // listening.
+    let process_mode = process_mode_for(&config);
+    let processor;
+    let synthesizer;
     // The real player's resolved label, when there is one. The system-source
-    // echo check below compares it with the actual capture device; the mock
-    // and dry-run players open nothing, so they leave it `None`.
+    // echo check below compares it with the actual capture device; the mock,
+    // dry-run, and notes players open nothing, so they leave it `None`.
     let mut player_label: Option<String> = None;
-    let mut player: Box<dyn Player> = if !playback_can_occur(&config.mode, config.dry_run) {
-        // A dry run and respond mode both stay silent: the counting sink
-        // keeps the event stream honest while the room stays silent.
-        if config.dry_run {
-            println!("playback:  dry run (counted, silent)");
-        } else {
-            println!("output:    silent player (respond mode stays on screen)");
-        }
-        Box::new(CountingPlayer::new())
+    let mut player: Box<dyn Player>;
+    if process_mode.is_none() {
+        println!("mode:    notes (transcript only; processor and synthesizer are not used)");
+        processor = None;
+        synthesizer = None;
+        // The capture loop still holds a player handle. Notes never calls
+        // it, and this one opens no device.
+        player = Box::new(CountingPlayer::new());
     } else {
-        match config.synthesizer_provider.as_str() {
-            "piper" => {
-                let cpal_player =
-                    CpalPlayer::new(&cpal::default_host(), config.player_device.as_deref())?;
-                player_label = Some(cpal_player.device_label().to_string());
-                // The device rate is what the queue was resampled to; print
-                // it because a voice mismatch would be invisible otherwise.
-                match config.player_device.as_deref() {
-                    Some(device) => println!("player:    cpal output \"{device}\""),
-                    None => println!("player:    cpal output (system default)"),
+        println!("processor: {}", config.processor_provider);
+        processor = Some(build_processor(&config.processor_provider)?);
+        // The synthesizer is selected by the same dispatch the other stages
+        // use; "piper" only wires an HTTP client here, the server is
+        // contacted on the first utterance, where a failure becomes an
+        // error event and the session keeps running.
+        synthesizer = Some(build_synthesizer(&config.synthesizer_provider)?);
+        println!("synthesizer: {}", config.synthesizer_provider);
+        // The real player is CPAL glue and can fail on a machine with no
+        // output device, so like every stage that can fail it is built
+        // before the session announces Listening. Respond and a dry run
+        // stay silent, so a missing output device cannot stop them.
+        player = if !playback_can_occur(&config.mode, config.dry_run) {
+            if config.dry_run {
+                println!("playback:  dry run (counted, silent)");
+            } else {
+                println!("output:    silent player (respond mode stays on screen)");
+            }
+            Box::new(CountingPlayer::new())
+        } else {
+            match config.synthesizer_provider.as_str() {
+                "piper" => {
+                    let cpal_player =
+                        CpalPlayer::new(&cpal::default_host(), config.player_device.as_deref())?;
+                    player_label = Some(cpal_player.device_label().to_string());
+                    match config.player_device.as_deref() {
+                        Some(device) => println!("player:    cpal output \"{device}\""),
+                        None => println!("player:    cpal output (system default)"),
+                    }
+                    println!(
+                        "playback:  {} Hz, {} ch",
+                        cpal_player.device_rate(),
+                        cpal_player.device_channels()
+                    );
+                    Box::new(cpal_player)
                 }
-                println!(
-                    "playback:  {} Hz, {} ch",
-                    cpal_player.device_rate(),
-                    cpal_player.device_channels()
-                );
-                Box::new(cpal_player)
+                _ => {
+                    println!("output:    mock player (counts chunks, silent)");
+                    Box::new(CountingPlayer::new())
+                }
             }
-            _ => {
-                println!("output:    mock player (counts chunks, silent)");
-                Box::new(CountingPlayer::new())
-            }
-        }
-    };
+        };
+    }
 
     // `None` in the config means "whatever the OS calls default"; a name that
     // no longer exists falls back to the default inside `MicInput`. A system
@@ -382,6 +501,14 @@ where
         config.max_utterance_ms,
         endpoint::frames_for_ms(config.max_utterance_ms, config.chunk_duration_ms),
     );
+    // Notes keeps every WAV. A fresh directory per session means the next
+    // run does not overwrite `live_utterance_001.wav` from the previous one.
+    let notes_session = if process_mode.is_none() {
+        Some(notes_session_dir(output_dir)?)
+    } else {
+        None
+    };
+    let output_dir = notes_session.as_deref().unwrap_or(output_dir);
     println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
@@ -408,27 +535,16 @@ where
     };
     let mut endpoint_state = EndpointState::new();
     let mut pending_samples: Vec<f32> = Vec::new();
-    // The process stage is built above, with the other stages, so a
-    // construction failure happens before the session announces Listening.
-    // The mode field is a lean discriminant: the languages the stage call
-    // carries come from the top-level pair, so there is one source of
-    // truth for both.
-    let process_mode = match &config.mode {
-        AppMode::Respond { policy } => ProcessMode::Respond {
-            source_language: config.source_language.clone(),
-            target_language: config.target_language.clone(),
-            policy: policy.clone(),
-        },
-        AppMode::Translate => ProcessMode::Translate {
-            source_language: config.source_language.clone(),
-            target_language: config.target_language.clone(),
-        },
-    };
+    // `process_mode` was built with the other stages, before Listening.
+    // Notes leaves it `None` and the utterance path stops after the
+    // transcript. The languages on a translate or respond call come from
+    // the top-level pair, so there is one source of truth for both.
+    let transcript_only = process_mode.is_none();
     let mut gate = HalfDuplexGate::with_default_tail();
     // Duration of one drained/captured frame batch, for the gate's tail.
     let captured_ms = chunk_size as u64 * 1_000 / (sample_rate as u64 * channels as u64);
     let target_lang = config.target_language.clone();
-    let has_stop_signal = should_stop.is_some();
+    let stop_requested = || should_stop.as_ref().is_some_and(LiveStop::requested);
 
     // Playback plumbing and the per-utterance stages are grouped so the loop
     // can flush an utterance both mid-session and at teardown without
@@ -445,10 +561,13 @@ where
     };
     let stages = UtteranceStages {
         provider: provider.as_ref(),
+        should_stop: should_stop.as_ref(),
         provider_name: &provider_name,
-        processor: processor.as_ref(),
-        process_mode: &process_mode,
-        synthesizer: synthesizer.as_ref(),
+        processor: processor.as_deref(),
+        process_mode: process_mode.as_ref(),
+        synthesizer: synthesizer.as_deref(),
+        transcript_only,
+        audio_source: config.audio_source,
         on_event: &on_event,
         output_dir,
         sample_rate,
@@ -457,36 +576,27 @@ where
         target_language: &target_lang,
     };
 
-    loop {
-        // Exit conditions: either the timer expires (CLI mode) or
-        // the stop signal was set (Tauri mode). When `seconds` is
-        // `None`, the time path is skipped and only the stop signal
-        // can break the loop; when `should_stop` is `Some`, the
-        // time path is bypassed so a long-running Tauri session
-        // with both parameters exits exclusively on the stop flag.
-        if !has_stop_signal
-            && let Some(d) = total_duration
-            && start.elapsed() >= d
-        {
-            break;
-        }
-        if let Some(ref flag) = should_stop
-            && flag.load(Ordering::Relaxed)
-        {
-            break;
-        }
-
-        thread::sleep(tick);
-
-        while let Some(samples) = mic.next_chunk(chunk_size) {
-            let avg_volume = calculate_average_volume(&samples);
+    let limit = SessionLimit {
+        started: start,
+        total_duration,
+        should_stop: should_stop.as_ref(),
+    };
+    // Checked before every pull, not only once the buffer runs dry.
+    // A source that always has another chunk never leaves `next_chunk`,
+    // so a check that sits outside that loop never runs again.
+    drain_chunks_until_session_ends(
+        || mic.next_chunk(chunk_size),
+        tick,
+        &limit,
+        |samples| {
+            let avg_volume = calculate_average_volume(samples);
             let is_speech = should_transcribe_chunk(avg_volume, threshold);
 
             // The frame that closes an utterance belongs to it, so buffer
             // before deciding. A non-speech frame outside an utterance is
             // never buffered: silence alone must not accumulate.
             if endpoint_state.is_open() || is_speech {
-                pending_samples.extend_from_slice(&samples);
+                pending_samples.extend_from_slice(samples);
             }
 
             match endpoint::advance(&mut endpoint_state, is_speech, &endpoint_config) {
@@ -506,18 +616,18 @@ where
                     let _ = io::stdout().flush();
                 }
                 EndpointDecision::Utterance { frames } => {
-                    // Stop was pressed while this utterance was queued: do
-                    // not start another (possibly slow) model request after
-                    // cancellation. The audio is dropped, not flushed.
-                    if let Some(ref flag) = should_stop
-                        && flag.load(Ordering::Relaxed)
-                    {
+                    // Stop was pressed while this utterance was queued.
+                    // Translate and respond drop it: another model request
+                    // after cancellation would stall shutdown. Notes keeps
+                    // it and falls through, so the WAV is written before
+                    // the loop notices the flag and exits.
+                    if stop_requested() && !transcript_only {
                         pending_samples.clear();
-                        break;
+                        return Ok(ChunkDrain::Stop);
                     }
                     utterance_index += 1;
                     let utterance = std::mem::take(&mut pending_samples);
-                    if stages.run(utterance_index, frames, &utterance, &mut speaker)? {
+                    if stages.run(utterance_index, frames, &utterance, Some(&mut speaker))? {
                         // Playback happened: the audio captured meanwhile was
                         // our own voice, so an open utterance cannot span it.
                         endpoint_state.reset();
@@ -525,33 +635,25 @@ where
                     }
                 }
             }
-        }
-    }
+            Ok(ChunkDrain::Continue)
+        },
+    )?;
 
-    // Capture can stop mid-utterance. A timer-driven end (CLI) flushes the
-    // last turn so it is not silently dropped; an explicit Stop drops it,
-    // because the user asked the session to end and a queued utterance
-    // would make shutdown wait for another full model timeout.
-    let stop_cause = if let Some(ref flag) = should_stop
-        && flag.load(Ordering::Relaxed)
-    {
-        StopCause::StopSignal
-    } else {
-        StopCause::TimerExpired
-    };
-    match stop_flush(
+    // Capture can stop mid-utterance. The timer flushes the last turn.
+    // An explicit stop drops it for translate and respond, so shutdown
+    // does not start another model request. Notes flushes instead: the
+    // buffered audio is the note, and the WAV is left in the output
+    // directory. Ctrl-C reaches this path because the CLI turns SIGINT
+    // into `LiveStop`; the whisper worker is killed by that same flag.
+    stop_live_session(
+        &stages,
+        Some(&mut speaker),
         &endpoint_state,
         &endpoint_config,
-        pending_samples.len(),
-        stop_cause,
-    ) {
-        StopFlush::Speak { frames } => {
-            utterance_index += 1;
-            let utterance = std::mem::take(&mut pending_samples);
-            stages.run(utterance_index, frames, &utterance, &mut speaker)?;
-        }
-        StopFlush::Drop => pending_samples.clear(),
-    }
+        &mut pending_samples,
+        &mut utterance_index,
+        stop_requested(),
+    )?;
 
     // Counters out of the speaker first: it borrows the mic (and the
     // gate) for the whole session, and `drop(mic)` needs that borrow
@@ -560,15 +662,50 @@ where
     let spoken_ms = speaker.spoken_ms;
     drop(mic);
 
-    // Emit the final event: capture has stopped.
-    on_event(AppEvent::StatusChanged(AppStatus::Stopped));
     println!(
         "\nLive local transcription finished. {utterance_index} utterance(s) processed, {spoken} spoken ({spoken_ms} ms)."
     );
 
-    // Clean up the output directory if empty.
-    let _ = fs::remove_dir(output_dir);
+    Ok(())
+}
 
+/// Flush or drop the open utterance, emit `[status] stopped`, and drop
+/// an empty output directory unless this is notes mode.
+///
+/// Notes keeps every WAV `run` wrote. Deleting them after the transcript
+/// is what left `output/live_chunks` empty: notes finishes each utterance
+/// immediately, so the file is gone before the next tick, and a killed
+/// process never reaches this function to flush what was still buffered.
+fn stop_live_session<F>(
+    stages: &UtteranceStages<'_, F>,
+    speaker: Option<&mut Speaker<'_>>,
+    endpoint_state: &EndpointState,
+    endpoint_config: &EndpointConfig,
+    pending_samples: &mut Vec<f32>,
+    utterance_index: &mut usize,
+    stop_requested: bool,
+) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
+    let cause = stop_cause_for(stop_requested, stages.transcript_only);
+    match stop_flush(
+        endpoint_state,
+        endpoint_config,
+        pending_samples.len(),
+        cause,
+    ) {
+        StopFlush::Speak { frames } => {
+            *utterance_index += 1;
+            let utterance = std::mem::take(pending_samples);
+            stages.run(*utterance_index, frames, &utterance, speaker)?;
+        }
+        StopFlush::Drop => pending_samples.clear(),
+    }
+    (stages.on_event)(AppEvent::StatusChanged(AppStatus::Stopped));
+    if !stages.transcript_only {
+        let _ = fs::remove_dir(stages.output_dir);
+    }
     Ok(())
 }
 
@@ -633,18 +770,27 @@ impl Speaker<'_> {
     }
 }
 
-/// The stages every closed utterance goes through: one WAV, one provider
-/// call, one process call, one synthesis, one playback.
+/// The stages every closed utterance goes through. Notes mode stops after
+/// the provider call. Translate and respond continue through process,
+/// synthesis, and playback.
 ///
 /// Owns nothing; the runner owns the handles. Extracted so the capture loop
 /// can flush an utterance both mid-session and at teardown without repeating
 /// the sequence.
 struct UtteranceStages<'a, F> {
     provider: &'a dyn LocalTranscriptionProvider,
+    should_stop: Option<&'a LiveStop<'a>>,
     provider_name: &'a str,
-    processor: &'a dyn Processor,
-    process_mode: &'a ProcessMode,
-    synthesizer: &'a dyn Synthesizer,
+    processor: Option<&'a dyn Processor>,
+    process_mode: Option<&'a ProcessMode>,
+    synthesizer: Option<&'a dyn Synthesizer>,
+    /// Set from [`process_mode_for`] returning `None`. Checked before any
+    /// processor or synthesizer call, including when a caller attached
+    /// those stages by mistake.
+    transcript_only: bool,
+    /// Capture source for every utterance in this session. The transcript
+    /// event's speaker is derived from it.
+    audio_source: AudioSource,
     on_event: &'a F,
     output_dir: &'a Path,
     sample_rate: u32,
@@ -655,7 +801,7 @@ struct UtteranceStages<'a, F> {
 
 impl<F> UtteranceStages<'_, F>
 where
-    F: Fn(AppEvent) + Send + Sync + 'static,
+    F: Fn(AppEvent),
 {
     /// Run the whole utterance through the pipeline.
     ///
@@ -666,7 +812,7 @@ where
         utterance_index: usize,
         frames: usize,
         samples: &[f32],
-        speaker: &mut Speaker<'_>,
+        speaker: Option<&mut Speaker<'_>>,
     ) -> Result<bool> {
         let filename = format_live_utterance_filename(utterance_index);
         let wav_path = self.output_dir.join(&filename);
@@ -695,7 +841,13 @@ where
 
         let _ = io::stdout().flush();
 
-        // Delete the temporary WAV whatever the provider did with it.
+        // Translate and respond only needed the WAV for the provider
+        // call, so it is deleted once the later stages have run. Notes
+        // keeps it: the file is the captured chunk, and deleting it is
+        // why a notes session left `output/live_chunks` empty.
+        if self.transcript_only {
+            return Ok(spoke);
+        }
         if let Err(e) = fs::remove_file(&wav_path) {
             eprintln!(
                 "{} warning: could not delete temp WAV {}: {e}",
@@ -712,20 +864,50 @@ where
         utterance_index: usize,
         duration_ms: u64,
         wav_path: &Path,
-        speaker: &mut Speaker<'_>,
+        speaker: Option<&mut Speaker<'_>>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
-        match self.provider.transcribe(&wav_path_str) {
-            Ok(text) => {
+        // A notes flush runs after Stop is already set. Passing that flag
+        // makes the provider return Ok(None), so the WAV is saved and the
+        // transcript is dropped. Transcribe that kept note without the
+        // flag. An in-flight notes request still receives the flag, so
+        // Ctrl-C during the HTTP call can cancel it.
+        let cancel = match self.should_stop {
+            Some(stop) if self.transcript_only && LiveStop::requested(stop) => None,
+            other => other,
+        };
+        let result = self.provider.transcribe(&wav_path_str, cancel);
+        // Stop may race with a reply already in the pipe. Translate and
+        // respond drop that turn so shutdown does not start another model
+        // request. Notes keeps a transcript it already has.
+        if !self.transcript_only && self.should_stop.is_some_and(LiveStop::requested) {
+            return false;
+        }
+        match result {
+            Ok(None) => false,
+            Ok(Some(text)) => {
                 (self.on_event)(build_transcript_event(
                     utterance_index,
                     text.clone(),
                     self.provider_name.to_string(),
                     true,
                     duration_ms,
+                    self.audio_source,
                 ));
 
-                match self.processor.process(&text, self.process_mode) {
+                if self.transcript_only {
+                    return false;
+                }
+                let (Some(processor), Some(process_mode), Some(synthesizer)) =
+                    (self.processor, self.process_mode, self.synthesizer)
+                else {
+                    (self.on_event)(build_error_event(format!(
+                        "[utterance {utterance_index}] processor error: process stage was not built"
+                    )));
+                    return false;
+                };
+
+                match processor.process(&text, process_mode) {
                     Ok(Some(output)) => {
                         // The rendered text is both the UI payload and the
                         // thing to speak, so keep a copy before the event
@@ -743,9 +925,9 @@ where
                         // silence (nothing to speak), `Err` is a real
                         // failure the user must see, never silence.
                         match synthesize_output(
-                            self.process_mode,
+                            process_mode,
                             &output,
-                            self.synthesizer,
+                            synthesizer,
                             self.target_language,
                         ) {
                             Ok(Some((speech, chunk))) => {
@@ -758,6 +940,12 @@ where
                                     chunk.is_final,
                                 ));
 
+                                let Some(speaker) = speaker else {
+                                    (self.on_event)(build_error_event(format!(
+                                        "[utterance {utterance_index}] playback error: no player for this utterance"
+                                    )));
+                                    return false;
+                                };
                                 if let Err(e) = speaker.speak(utterance_index, &chunk) {
                                     (self.on_event)(build_error_event(format!(
                                         "[utterance {utterance_index}] playback error: {e}"
@@ -798,6 +986,92 @@ where
     }
 }
 
+/// Transcribe one WAV in notes mode and stop.
+///
+/// No capture device, no processor, and no synthesizer. The caller has
+/// already validated `config`. A path that is missing or not a WAV is an
+/// error. The file is left in place: this is the user's recording, not a
+/// temporary utterance the live loop wrote.
+pub fn run_notes_file<F>(config: &AppRuntimeConfig, wav_path: &Path, on_event: F) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
+    run_notes_file_with_stop(config, wav_path, None, on_event)
+}
+
+/// [`run_notes_file`] plus the CLI stop flag.
+///
+/// `--file` blocks inside the provider. `should_stop` is the same
+/// [`LiveStop`] the live runner passes, which is what
+/// `install_ctrl_c_stop` feeds. `local-whisper` kills its worker when
+/// that flag flips, so a stop during the HTTP call still ends in
+/// `[status] stopped` without waiting out the request timeout.
+pub fn run_notes_file_with_stop<F>(
+    config: &AppRuntimeConfig,
+    wav_path: &Path,
+    should_stop: Option<&LiveStop<'_>>,
+    on_event: F,
+) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
+    let provider = transcription::build_provider(&config.transcription_provider)?;
+    run_notes_file_with(config, wav_path, provider.as_ref(), should_stop, on_event)
+}
+
+pub fn run_notes_file_with<F>(
+    config: &AppRuntimeConfig,
+    wav_path: &Path,
+    provider: &dyn crate::transcription::LocalTranscriptionProvider,
+    should_stop: Option<&LiveStop<'_>>,
+    on_event: F,
+) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
+    if process_mode_for(config).is_some() {
+        anyhow::bail!(
+            "--file is the no-microphone path for --mode notes; drop --file or pass --mode notes"
+        );
+    }
+    if !wav_path.is_file() {
+        anyhow::bail!("no such WAV: {}", wav_path.display());
+    }
+    let duration_ms = notes_wav_duration_ms(wav_path)?;
+    println!("provider: {}", provider.name());
+    println!("mode:    notes (transcript only; processor and synthesizer are not used)");
+    println!("file:    {}", wav_path.display());
+
+    on_event(AppEvent::StatusChanged(AppStatus::Listening));
+    if should_stop.is_some_and(LiveStop::requested) {
+        on_event(AppEvent::StatusChanged(AppStatus::Stopped));
+        return Ok(());
+    }
+    let path_str = wav_path.to_string_lossy();
+    match provider.transcribe(&path_str, should_stop) {
+        Ok(Some(text)) => on_event(build_transcript_event(
+            1,
+            text,
+            config.transcription_provider.clone(),
+            true,
+            duration_ms,
+            config.audio_source,
+        )),
+        // Stop cancelled the request. No transcript and no provider error.
+        Ok(None) => {}
+        Err(err) if should_stop.is_some_and(LiveStop::requested) => {
+            let _ = err;
+        }
+        Err(err) => {
+            let message = format!("[utterance 1] transcription error: {err}");
+            on_event(build_error_event(message.clone()));
+            return Err(err.context(message));
+        }
+    }
+    on_event(AppEvent::StatusChanged(AppStatus::Stopped));
+    Ok(())
+}
+
 /// Discard capture until the gate allows draining again.
 ///
 /// Runs **after** playback returned (`end_speaking`) and after the caller
@@ -828,6 +1102,65 @@ fn discard_blocked_capture(
     }
 }
 
+/// When the capture loop should leave.
+///
+/// A raised stop flag ends the session. A finite window still ends it
+/// when the flag is present but not yet set, so a CLI smoke test that
+/// also installs Ctrl-C does not run forever. Tauri passes no window.
+struct SessionLimit<'a> {
+    started: Instant,
+    total_duration: Option<Duration>,
+    should_stop: Option<&'a LiveStop<'a>>,
+}
+
+impl SessionLimit<'_> {
+    fn reached(&self) -> bool {
+        if self.should_stop.is_some_and(LiveStop::requested) {
+            return true;
+        }
+        self.total_duration
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+    }
+}
+
+/// What one captured chunk told the drain to do next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkDrain {
+    /// Keep pulling chunks.
+    Continue,
+    /// Stop pulling. Stop was pressed before a model request, and the
+    /// outer check then ends the session.
+    Stop,
+}
+
+/// Pull chunks until the session limit or until `next_chunk` runs dry.
+///
+/// The limit has to be read before every pull. A source that never
+/// returns `None` stays inside the pull loop, and a check that runs only
+/// before that loop never gets another turn.
+fn drain_chunks_until_session_ends(
+    mut next_chunk: impl FnMut() -> Option<Vec<f32>>,
+    tick: Duration,
+    limit: &SessionLimit<'_>,
+    mut on_chunk: impl FnMut(&[f32]) -> Result<ChunkDrain>,
+) -> Result<()> {
+    loop {
+        if limit.reached() {
+            break;
+        }
+        thread::sleep(tick);
+        while !limit.reached() {
+            let Some(samples) = next_chunk() else {
+                break;
+            };
+            if on_chunk(&samples)? == ChunkDrain::Stop {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ===== Unit tests ========================================================
 
 #[cfg(test)]
@@ -835,6 +1168,8 @@ mod tests {
     use super::*;
     use crate::processor::OutputKind;
     use crate::synthesis::MockSynthesizer;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // ---- format_live_utterance_filename --------------------------------
 
@@ -1008,6 +1343,12 @@ mod tests {
         assert!(!playback_can_occur(&respond_app_mode(), true));
     }
 
+    #[test]
+    fn notes_mode_never_opens_the_player() {
+        assert!(!playback_can_occur(&AppMode::Notes, false));
+        assert!(!playback_can_occur(&AppMode::Notes, true));
+    }
+
     // ---- live_utterance_status_message ----------------------------------
 
     #[test]
@@ -1152,6 +1493,682 @@ mod tests {
         assert_eq!(
             stop_flush(&state, &cfg, 16_000, StopCause::TimerExpired),
             StopFlush::Speak { frames: 1 }
+        );
+    }
+
+    // ---- notes mode ----------------------------------------------------
+    //
+    // The capture loop is CPAL and stays untested. These call the same
+    // utterance function the loop calls, with mock-local, so a notes
+    // session's "transcribe and stop" rule is pinned without a microphone.
+
+    use crate::audio::chunk_recorder::write_chunk_wav;
+    use crate::processor::processor::Output;
+    use crate::transcription::mock_local::MockLocalProvider;
+
+    /// Panics if notes mode reaches the process or synthesis stage.
+    struct BombStage {
+        calls: AtomicUsize,
+    }
+
+    impl Processor for BombStage {
+        fn process(&self, _text: &str, _mode: &ProcessMode) -> anyhow::Result<Option<Output>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("notes mode must not call the processor");
+        }
+    }
+
+    impl Synthesizer for BombStage {
+        fn synthesize(&self, _speech: &Speech) -> anyhow::Result<Option<AudioChunk>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("notes mode must not call the synthesizer");
+        }
+    }
+
+    struct CountingProcessor {
+        calls: AtomicUsize,
+    }
+
+    impl Processor for CountingProcessor {
+        fn process(&self, text: &str, mode: &ProcessMode) -> anyhow::Result<Option<Output>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let ProcessMode::Translate {
+                source_language,
+                target_language,
+            } = mode
+            else {
+                panic!("the fixture is a translate call");
+            };
+            Ok(Some(Output {
+                kind: OutputKind::Translate,
+                source_text: text.to_string(),
+                text: format!("rendered {text}"),
+                source_language: source_language.clone(),
+                target_language: target_language.clone(),
+                is_final: true,
+                blocked: None,
+            }))
+        }
+    }
+
+    struct SilentSynthesizer;
+
+    impl Synthesizer for SilentSynthesizer {
+        fn synthesize(&self, _speech: &Speech) -> anyhow::Result<Option<AudioChunk>> {
+            Ok(None)
+        }
+    }
+
+    fn notes_config() -> AppRuntimeConfig {
+        AppRuntimeConfig {
+            mode: AppMode::Notes,
+            transcription_provider: "mock-local".to_string(),
+            ..AppRuntimeConfig::default()
+        }
+    }
+
+    fn write_one_second_wav(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("sample.wav");
+        write_chunk_wav(&path, &[0.2_f32; 16_000], 1, 16_000).expect("wav");
+        path
+    }
+
+    fn fresh_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tardis-notes-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn process_mode_for_notes_is_none_and_the_others_carry_languages() {
+        let notes = notes_config();
+        assert!(process_mode_for(&notes).is_none());
+
+        let translate = AppRuntimeConfig::default();
+        match process_mode_for(&translate) {
+            Some(ProcessMode::Translate {
+                source_language,
+                target_language,
+            }) => {
+                assert_eq!(source_language, translate.source_language);
+                assert_eq!(target_language, translate.target_language);
+            }
+            other => panic!("translate must build a process mode, got {other:?}"),
+        }
+
+        let respond = AppRuntimeConfig {
+            mode: AppMode::Respond {
+                policy: crate::processor::processor::RespondPolicy {
+                    host_names: vec!["Ana".to_string()],
+                    answer_questions_only: true,
+                    require_name: true,
+                    allow_commitments: false,
+                },
+            },
+            ..AppRuntimeConfig::default()
+        };
+        assert!(matches!(
+            process_mode_for(&respond),
+            Some(ProcessMode::Respond { .. })
+        ));
+    }
+
+    #[test]
+    fn notes_mode_transcribes_with_mock_local_and_skips_later_stages() {
+        let dir = fresh_dir("skip");
+        let wav = write_one_second_wav(&dir);
+        let provider = MockLocalProvider::new();
+        let bomb = BombStage {
+            calls: AtomicUsize::new(0),
+        };
+        let mode = ProcessMode::Translate {
+            source_language: "en".to_string(),
+            target_language: "es".to_string(),
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let stages = UtteranceStages {
+            provider: &provider,
+            should_stop: None,
+            provider_name: "mock-local",
+            processor: Some(&bomb),
+            process_mode: Some(&mode),
+            synthesizer: Some(&bomb),
+            transcript_only: true,
+            audio_source: AudioSource::Mic,
+            on_event: &|event| events.lock().expect("events").push(event),
+            output_dir: &dir,
+            sample_rate: 16_000,
+            channels: 1,
+            chunk_duration_ms: 1_000,
+            target_language: "es",
+        };
+
+        let spoke = stages.transcribe_process_and_speak(1, 1_000, &wav, None);
+
+        assert!(!spoke);
+        assert_eq!(bomb.calls.load(Ordering::SeqCst), 0);
+        let events = events.lock().expect("events");
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AppEvent::Transcript(transcript) => {
+                assert_eq!(transcript.text, "mock transcript for sample.wav");
+                assert_eq!(transcript.provider, "mock-local");
+                assert_eq!(transcript.chunk_index, 1);
+                assert!(transcript.is_final);
+                assert_eq!(transcript.duration_ms, 1_000);
+                assert_eq!(transcript.source, AudioSource::Mic);
+                assert_eq!(
+                    transcript.speaker,
+                    crate::app::events::TranscriptSpeaker::You
+                );
+            }
+            other => panic!("expected one transcript, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_audio_transcript_is_attributed_to_remote() {
+        let dir = fresh_dir("remote");
+        let wav = write_one_second_wav(&dir);
+        let provider = MockLocalProvider::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let stages = UtteranceStages {
+            provider: &provider,
+            should_stop: None,
+            provider_name: "mock-local",
+            processor: None,
+            process_mode: None,
+            synthesizer: None,
+            transcript_only: true,
+            audio_source: AudioSource::System,
+            on_event: &|event| events.lock().expect("events").push(event),
+            output_dir: &dir,
+            sample_rate: 16_000,
+            channels: 1,
+            chunk_duration_ms: 1_000,
+            target_language: "es",
+        };
+
+        let spoke = stages.transcribe_process_and_speak(1, 1_000, &wav, None);
+
+        assert!(!spoke);
+        let events = events.lock().expect("events");
+        match &events[0] {
+            AppEvent::Transcript(transcript) => {
+                assert_eq!(transcript.source, AudioSource::System);
+                assert_eq!(
+                    transcript.speaker,
+                    crate::app::events::TranscriptSpeaker::Remote
+                );
+            }
+            other => panic!("expected one transcript, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translate_mode_still_processes_a_mock_local_transcript() {
+        // The notes early-return must not become the only path. The
+        // synthesizer returns nothing, so this never needs a player.
+        let provider = MockLocalProvider::new();
+        let processor = CountingProcessor {
+            calls: AtomicUsize::new(0),
+        };
+        let synthesizer = SilentSynthesizer;
+        let mode = ProcessMode::Translate {
+            source_language: "en".to_string(),
+            target_language: "es".to_string(),
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let stages = UtteranceStages {
+            provider: &provider,
+            should_stop: None,
+            provider_name: "mock-local",
+            processor: Some(&processor),
+            process_mode: Some(&mode),
+            synthesizer: Some(&synthesizer),
+            transcript_only: false,
+            audio_source: AudioSource::Mic,
+            on_event: &|event| events.lock().expect("events").push(event),
+            output_dir: std::path::Path::new("."),
+            sample_rate: 16_000,
+            channels: 1,
+            chunk_duration_ms: 1_000,
+            target_language: "es",
+        };
+
+        let spoke =
+            stages.transcribe_process_and_speak(2, 500, std::path::Path::new("clip.wav"), None);
+
+        assert!(!spoke);
+        assert_eq!(processor.calls.load(Ordering::SeqCst), 1);
+        let events = events.lock().expect("events");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AppEvent::Transcript(transcript) if transcript.text == "mock transcript for clip.wav"
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::Output(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AppEvent::Speech(_)))
+        );
+    }
+
+    #[test]
+    fn run_notes_file_emits_the_mock_local_transcript_and_no_render() {
+        let dir = fresh_dir("file");
+        let wav = write_one_second_wav(&dir);
+        let events = std::sync::Mutex::new(Vec::new());
+        run_notes_file(&notes_config(), &wav, |event| {
+            events.lock().expect("events").push(event);
+        })
+        .expect("notes file");
+
+        let events = events.lock().expect("events");
+        assert!(matches!(
+            events.first(),
+            Some(AppEvent::StatusChanged(AppStatus::Listening))
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(AppEvent::StatusChanged(AppStatus::Stopped))
+        ));
+        let transcript = events.iter().find_map(|event| match event {
+            AppEvent::Transcript(transcript) => Some(transcript),
+            _ => None,
+        });
+        let transcript = transcript.expect("a transcript event");
+        assert_eq!(transcript.text, "mock transcript for sample.wav");
+        assert_eq!(transcript.provider, "mock-local");
+        assert_eq!(transcript.duration_ms, 1_000);
+        assert_eq!(transcript.source, AudioSource::Mic);
+        assert_eq!(
+            transcript.speaker,
+            crate::app::events::TranscriptSpeaker::You
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AppEvent::Output(_) | AppEvent::Speech(_) | AppEvent::Error(_)
+        )));
+        assert!(wav.is_file(), "the caller's WAV must stay on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_notes_file_rejects_translate_mode() {
+        let dir = fresh_dir("translate");
+        let wav = write_one_second_wav(&dir);
+        let err = run_notes_file(&AppRuntimeConfig::default(), &wav, |_| {})
+            .expect_err("translate must not take the notes file path");
+        assert!(
+            err.to_string().contains("--mode notes"),
+            "the error must name notes mode, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_notes_file_rejects_a_missing_wav() {
+        let err = run_notes_file(
+            &notes_config(),
+            std::path::Path::new("/tmp/tardis-notes-missing.wav"),
+            |_| {},
+        )
+        .expect_err("missing file");
+        assert!(err.to_string().contains("no such WAV"), "got: {err}");
+    }
+
+    #[test]
+    fn capture_window_honors_a_stop_flag_and_the_timer() {
+        let stop = AtomicBool::new(false);
+        let within = SessionLimit {
+            started: Instant::now(),
+            total_duration: Some(Duration::from_secs(10)),
+            should_stop: Some(&LiveStop {
+                signal: &stop,
+                worker_exe: std::path::Path::new("unused"),
+            }),
+        };
+        assert!(!within.reached());
+        let expired = SessionLimit {
+            started: Instant::now() - Duration::from_secs(10),
+            total_duration: Some(Duration::from_secs(10)),
+            should_stop: Some(&LiveStop {
+                signal: &stop,
+                worker_exe: std::path::Path::new("unused"),
+            }),
+        };
+        assert!(
+            expired.reached(),
+            "a window still ends when Ctrl-C is armed"
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(within.reached());
+        let open = SessionLimit {
+            started: Instant::now(),
+            total_duration: None,
+            should_stop: None,
+        };
+        assert!(!open.reached());
+    }
+
+    #[test]
+    fn notes_interrupt_flushes_and_translate_interrupt_drops() {
+        assert_eq!(
+            stop_cause_for(true, true),
+            StopCause::TimerExpired,
+            "notes has no model call to cancel, so Ctrl-C flushes"
+        );
+        assert_eq!(stop_cause_for(false, true), StopCause::TimerExpired);
+        assert_eq!(
+            stop_cause_for(true, false),
+            StopCause::StopSignal,
+            "translate and respond still drop an explicit stop"
+        );
+        assert_eq!(stop_cause_for(false, false), StopCause::TimerExpired);
+    }
+
+    #[test]
+    fn notes_ctrl_c_keeps_the_captured_chunk_and_emits_stopped() {
+        // Fake input: one second of speech, the endpoint left open the
+        // way a Ctrl-C mid-utterance finds it. No microphone and no
+        // SIGINT. This is the shutdown the Ctrl-C flag reaches.
+        let dir = fresh_dir("ctrlc");
+        let provider = MockLocalProvider::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        // The flag is already raised, the way Ctrl-C leaves it before the
+        // flush. Passing it through would cancel the transcription of the
+        // note this shutdown just decided to keep.
+        let stop = AtomicBool::new(true);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
+        let stages = UtteranceStages {
+            provider: &provider,
+            should_stop: Some(&live_stop),
+            provider_name: "mock-local",
+            processor: None,
+            process_mode: None,
+            synthesizer: None,
+            transcript_only: true,
+            audio_source: AudioSource::Mic,
+            on_event: &|event| events.lock().expect("events").push(event),
+            output_dir: &dir,
+            sample_rate: 16_000,
+            channels: 1,
+            chunk_duration_ms: 1_000,
+            target_language: "es",
+        };
+        let cfg = EndpointConfig {
+            chunk_duration_ms: 1_000,
+            hangover_ms: 400,
+            min_speech_ms: 200,
+            max_utterance_ms: 15_000,
+        };
+        let mut state = EndpointState::new();
+        assert_eq!(
+            endpoint::advance(&mut state, true, &cfg),
+            EndpointDecision::Continue
+        );
+        let mut pending = vec![0.2_f32; 16_000];
+        let mut index = 0;
+        stop_live_session(&stages, None, &state, &cfg, &mut pending, &mut index, true)
+            .expect("notes shutdown");
+
+        let events = events.lock().expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped))),
+            "Ctrl-C must emit [status] stopped, got: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AppEvent::Transcript(transcript) if transcript.text == "mock transcript for live_utterance_001.wav"
+        )));
+        let wav = dir.join("live_utterance_001.wav");
+        assert!(wav.is_file(), "the flushed chunk must stay on disk");
+        assert!(
+            std::fs::metadata(&wav).expect("wav metadata").len() > 0,
+            "the kept chunk must not be empty"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_sessions_do_not_share_a_wav_directory() {
+        let parent = fresh_dir("sessions");
+        let first = notes_session_dir(&parent).expect("first session");
+        let marker = first.join("live_utterance_001.wav");
+        std::fs::write(&marker, b"kept").expect("marker");
+        let second = notes_session_dir(&parent).expect("second session");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&marker).expect("marker still there"), b"kept");
+        assert!(!second.join("live_utterance_001.wav").exists());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn notes_file_provider_failure_returns_an_error() {
+        struct FailingProvider;
+        impl crate::transcription::LocalTranscriptionProvider for FailingProvider {
+            fn name(&self) -> &'static str {
+                "local-whisper"
+            }
+            fn transcribe(
+                &self,
+                _file_path: &str,
+                _stop: Option<&LiveStop<'_>>,
+            ) -> Result<Option<String>> {
+                anyhow::bail!("connection refused")
+            }
+        }
+
+        let dir = fresh_dir("file-fail");
+        let wav = write_one_second_wav(&dir);
+        let events = std::sync::Mutex::new(Vec::new());
+        let err = run_notes_file_with(&notes_config(), &wav, &FailingProvider, None, |event| {
+            events.lock().expect("events").push(event);
+        })
+        .expect_err("a provider failure must fail the one-shot command");
+        assert!(
+            err.to_string().contains("connection refused"),
+            "the command error must name the provider failure, got: {err}"
+        );
+        let events = events.lock().expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::Error(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped))),
+            "a failed file run must not look like a clean stop"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_file_accepts_16k_mono_and_rejects_other_rates_and_stereo() {
+        let dir = fresh_dir("wav-format");
+        let cases = [
+            ("ok-16k.wav", 16_000, 1u16, true),
+            ("rate-8k.wav", 8_000, 1, false),
+            ("rate-48k.wav", 48_000, 1, false),
+            ("stereo.wav", 16_000, 2, false),
+        ];
+        for (name, rate, channels, ok) in cases {
+            let path = dir.join(name);
+            let frames = rate as usize / 10;
+            let samples = vec![0.2_f32; frames * channels as usize];
+            write_chunk_wav(&path, &samples, channels, rate).expect("wav");
+            let result = run_notes_file(&notes_config(), &path, |_| {});
+            if ok {
+                assert!(result.is_ok(), "{name} must be accepted, got: {result:?}");
+            } else {
+                let err = result
+                    .expect_err("a non-16k-mono file must be rejected")
+                    .to_string();
+                assert!(
+                    err.contains(&rate.to_string()) && err.contains("16000"),
+                    "{name} must name the actual and expected rate, got: {err}"
+                );
+                assert!(
+                    err.contains(&format!("{channels} ch")) && err.contains("1 ch"),
+                    "{name} must name the actual and expected channels, got: {err}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stand-in for local-whisper: blocks in `transcribe` until the stop
+    /// flag flips, the way a Ctrl-C arrives during the HTTP call.
+    struct StoppingWhisper {
+        stop: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+    }
+
+    impl crate::transcription::LocalTranscriptionProvider for StoppingWhisper {
+        fn name(&self) -> &'static str {
+            "local-whisper"
+        }
+
+        fn transcribe(
+            &self,
+            _file_path: &str,
+            stop: Option<&LiveStop<'_>>,
+        ) -> Result<Option<String>> {
+            self.started.store(true, Ordering::SeqCst);
+            while !stop.is_some_and(LiveStop::requested) && !self.stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn stop_during_local_whisper_file_prints_stopped() {
+        let dir = fresh_dir("whisper-stop");
+        let wav = write_one_second_wav(&dir);
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let provider = StoppingWhisper {
+            stop: Arc::clone(&stop),
+            started: Arc::clone(&started),
+        };
+        let stop_for_ctrlc = Arc::clone(&stop);
+        let started_for_ctrlc = Arc::clone(&started);
+        thread::spawn(move || {
+            while !started_for_ctrlc.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            stop_for_ctrlc.store(true, Ordering::SeqCst);
+        });
+        let config = AppRuntimeConfig {
+            transcription_provider: "local-whisper".to_string(),
+            mode: AppMode::Notes,
+            ..notes_config()
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: std::path::Path::new("unused"),
+        };
+        run_notes_file_with(&config, &wav, &provider, Some(&live_stop), |event| {
+            events.lock().expect("events").push(event)
+        })
+        .expect("file run returns after stop");
+
+        assert!(
+            started.load(Ordering::SeqCst),
+            "stop must arrive during the whisper call"
+        );
+        let events = events.lock().expect("events");
+        let stopped = events
+            .iter()
+            .find(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped)))
+            .expect("a stopped status");
+        assert_eq!(
+            crate::app::events::format_app_event_for_console(stopped),
+            "[status] stopped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source that always has another chunk must still end when the
+    /// window elapses. The pull loop used to check the limit only after
+    /// `next_chunk` returned `None`, so this case never returned.
+    ///
+    /// `release` is the test's own bound. `cargo test` waits for every
+    /// spawned thread, so a drain that ignores the limit has to be told
+    /// to return `None` or the process sits there after the assertion
+    /// has already failed.
+    #[test]
+    fn live_capture_stops_at_its_limit_when_the_source_never_drains() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let release = Arc::new(AtomicBool::new(false));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let release_worker = Arc::clone(&release);
+        let pulls_worker = Arc::clone(&pulls);
+
+        let worker = thread::spawn(move || {
+            let limit = SessionLimit {
+                started: Instant::now(),
+                total_duration: Some(Duration::from_millis(50)),
+                should_stop: None,
+            };
+            drain_chunks_until_session_ends(
+                || {
+                    if release_worker.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    pulls_worker.fetch_add(1, Ordering::Relaxed);
+                    Some(vec![0.0; 4])
+                },
+                Duration::from_millis(1),
+                &limit,
+                |_| Ok(ChunkDrain::Continue),
+            )
+        });
+
+        let bound = Duration::from_secs(1);
+        let wait_started = Instant::now();
+        while !worker.is_finished() && wait_started.elapsed() < bound {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !worker.is_finished() {
+            release.store(true, Ordering::Relaxed);
+        }
+        worker
+            .join()
+            .expect("drain thread panicked")
+            .expect("drain returned an error");
+        assert!(
+            !release.load(Ordering::Relaxed),
+            "capture was still pulling chunks after its limit; the test had to stop the source"
+        );
+        assert!(
+            pulls.load(Ordering::Relaxed) >= 2,
+            "the never-draining source should have been pulled more than once"
         );
     }
 }

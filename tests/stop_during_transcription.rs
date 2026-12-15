@@ -1,30 +1,23 @@
-//! Known-failing repro of issue #114.
+//! Stop during an in-flight local Whisper request.
 //!
-//! Desktop Stop stores `true` in an `AtomicBool`. The live runner polls that
-//! flag between utterances, then blocks in
-//! [`LocalTranscriptionProvider::transcribe`] for the derived HTTP deadline
-//! (audio length × 5 + 30 s). A 15 s utterance therefore waits up to 105 s,
-//! and Start stays refused for that whole window.
-//!
-//! The capture device is not the hang. Once an utterance WAV exists, the
-//! runner calls `transcribe` and does not pass the stop flag in. This test
-//! starts there: a 15 s WAV, a server that accepts the upload and sends no
-//! response, and the stop flag set. The request has to end within 2 s, with
-//! no transcript. On current master it does not.
+//! Desktop Stop stores `true` in an `AtomicBool`. Once an utterance WAV
+//! exists, the live runner calls [`LocalTranscriptionProvider::transcribe`]
+//! with that flag. A 15 s utterance's HTTP deadline is 105 s. The call
+//! has to return within 2 s, with no transcript.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tardis::transcription::LocalTranscriptionProvider;
 use tardis::transcription::local_whisper::{
     LocalWhisperClient, transcription_timeout_for_utterance,
 };
+use tardis::transcription::{LiveStop, LocalTranscriptionProvider};
 
 const SAMPLE_RATE: u32 = 8_000;
 const AUDIO_MS: u64 = 15_000;
@@ -115,93 +108,87 @@ fn accept_upload(listener: TcpListener) -> TcpStream {
 }
 
 #[test]
-#[ignore = "KNOWN-FAILING (#114): Stop does not cancel an in-flight local-whisper transcription"]
 fn stop_during_inflight_whisper_request_ends_before_the_deadline() {
     let deadline = transcription_timeout_for_utterance(AUDIO_MS);
     assert!(
         CANCEL_BUDGET < deadline,
         "the cancel budget has to sit inside the derived deadline ({deadline:?})"
     );
+    assert_eq!(deadline, Duration::from_secs(105));
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");
     let address = listener.local_addr().expect("local addr");
     let wav = TestWav::new();
-    let client = LocalWhisperClient::new(format!("http://{address}"), "base", Some("en".into()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let held: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+    let client = LocalWhisperClient::new(format!("http://{address}"), "base", Some("en".into()))
+        .expect("build Whisper client");
+    let stop = AtomicBool::new(false);
+    let held: Mutex<Option<TcpStream>> = Mutex::new(None);
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel();
-
     let path = wav.0.to_str().expect("utf-8 temp path").to_string();
-    let client_thread = thread::spawn(move || {
-        let result = client.transcribe(&path);
-        let _ = done_tx.send(result);
-    });
+    let worker_exe = Path::new(env!("CARGO_BIN_EXE_tardis"));
 
-    let held_for_server = Arc::clone(&held);
-    let server_thread = thread::spawn(move || {
-        let mut stream = accept_upload(listener);
-        let parked = stream.try_clone().expect("clone socket");
-        *held_for_server.lock().expect("held socket") = Some(parked);
-        ready_tx.send(()).expect("signal upload");
-        // Stay open until the client disconnects or the test shuts the socket.
-        let mut probe = [0u8; 1];
-        let _ = stream.read(&mut probe);
-    });
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut stream = accept_upload(listener);
+            let parked = stream.try_clone().expect("clone socket");
+            *held.lock().expect("held socket") = Some(parked);
+            ready_tx.send(()).expect("signal upload");
+            let mut probe = [0u8; 1];
+            let _ = stream.read(&mut probe);
+        });
 
-    ready_rx
-        .recv_timeout(SETUP_BUDGET)
-        .expect("upload never arrived; the request was not in flight");
-
-    // Same signal `stop_live_transcription` flips. `transcribe` does not take it.
-    stop.store(true, Ordering::Relaxed);
-    let stalled_for = Instant::now();
-
-    match done_rx.recv_timeout(CANCEL_BUDGET) {
-        Ok(Ok(text)) => {
-            shutdown_held(&held);
-            let _ = client_thread.join();
-            let _ = server_thread.join();
-            panic!("in-flight request returned a transcript after Stop: {text:?}");
-        }
-        Ok(Err(error)) => {
-            let elapsed = stalled_for.elapsed();
-            shutdown_held(&held);
-            let _ = client_thread.join();
-            let _ = server_thread.join();
-            panic!(
-                "in-flight request ended in {elapsed:?} with an error instead of staying \
-                 open for the {deadline:?} deadline (stop={}): {error}",
-                stop.load(Ordering::Relaxed)
+        scope.spawn(|| {
+            let provider: &dyn LocalTranscriptionProvider = &client;
+            let result = provider.transcribe(
+                &path,
+                Some(&LiveStop {
+                    signal: &stop,
+                    worker_exe,
+                }),
             );
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            let elapsed = stalled_for.elapsed();
-            shutdown_held(&held);
-            let unblocked = done_rx.recv_timeout(Duration::from_secs(5));
-            if unblocked.is_ok() {
-                let _ = client_thread.join();
+            let _ = done_tx.send(result);
+        });
+
+        ready_rx.recv_timeout(SETUP_BUDGET).unwrap_or_else(|_| {
+            let early = done_rx.try_recv();
+            panic!("upload never arrived; the request was not in flight: {early:?}");
+        });
+
+        // Same flag `stop_live_transcription` flips, passed into `transcribe`.
+        stop.store(true, Ordering::Relaxed);
+        let stalled_for = Instant::now();
+        let outcome = done_rx.recv_timeout(CANCEL_BUDGET);
+        shutdown_held(&held);
+        let elapsed = stalled_for.elapsed();
+
+        match outcome {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(text))) => {
+                panic!("in-flight request returned a transcript after Stop: {text:?}");
             }
-            let _ = server_thread.join();
-            panic!(
-                "KNOWN-FAILING (#114): Stop does not cancel an in-flight local-whisper \
-                 transcription. stop={} was set after the WAV upload reached the server, and \
-                 LocalTranscriptionProvider::transcribe was still blocked {elapsed:?} later. \
-                 The derived deadline for this {AUDIO_MS} ms utterance is {deadline:?}. The \
-                 live runner only polls the flag between utterances, so the desktop session \
-                 stays in Stopping until that deadline. Closing the server socket afterwards \
-                 unblocked the client: {unblocked:?}.",
-                stop.load(Ordering::Relaxed)
-            );
+            Ok(Err(error)) => {
+                panic!(
+                    "in-flight request failed in {elapsed:?} instead of cancelling (stop={}): {error}",
+                    stop.load(Ordering::Relaxed)
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let unblocked = done_rx.recv_timeout(Duration::from_secs(5));
+                panic!(
+                    "Stop did not cancel an in-flight local-whisper transcription within \
+                     {elapsed:?}. stop={} was set after the WAV upload reached the server. \
+                     The derived deadline for this {AUDIO_MS} ms utterance is {deadline:?}. \
+                     Closing the server socket afterwards unblocked the client: {unblocked:?}.",
+                    stop.load(Ordering::Relaxed)
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("transcription thread ended without a result");
+            }
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            shutdown_held(&held);
-            let _ = client_thread.join();
-            let _ = server_thread.join();
-            panic!("transcription thread ended without a result");
-        }
-    }
+    });
 }
 
 fn shutdown_held(held: &Mutex<Option<TcpStream>>) {

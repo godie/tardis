@@ -74,6 +74,18 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
     open_restricted(options, path)
 }
 
+/// Create a new owner-only file without following or truncating an existing entry.
+pub(crate) fn create_new_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(OWNER_ONLY_FILE);
+    }
+    options.open(path)
+}
+
 /// Open `path` owner-only for reading and appending, creating it if needed.
 ///
 /// Read access is part of the contract: the history writer walks the tail
@@ -115,13 +127,13 @@ fn restrict_dir(_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn restrict_handle(file: &fs::File) -> io::Result<()> {
+pub(crate) fn restrict_handle(file: &fs::File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     file.set_permissions(fs::Permissions::from_mode(OWNER_ONLY_FILE))
 }
 
 #[cfg(not(unix))]
-fn restrict_handle(_file: &fs::File) -> io::Result<()> {
+pub(crate) fn restrict_handle(_file: &fs::File) -> io::Result<()> {
     Ok(())
 }
 

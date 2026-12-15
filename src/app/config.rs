@@ -49,6 +49,9 @@ pub enum AppMode {
         #[serde(default)]
         policy: crate::processor::processor::RespondPolicy,
     },
+    /// Transcribe each speech segment and stop. The live runner does not
+    /// build a processor or a synthesizer, and it does not play audio.
+    Notes,
 }
 
 /// Accepts a `null` mode the way a missing one is accepted: a file may
@@ -77,6 +80,19 @@ pub enum AudioSource {
     Mic,
     /// A system-audio loopback input (BlackHole on macOS).
     System,
+}
+
+impl AudioSource {
+    /// Wire and console label: `"mic"` or `"system"`.
+    ///
+    /// Same spelling serde emits for this enum, so a transcript line
+    /// and a `runtime.json` name the source the same way.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Mic => "mic",
+            Self::System => "system",
+        }
+    }
 }
 
 impl std::str::FromStr for AudioSource {
@@ -343,6 +359,7 @@ pub fn normalize_runtime_config(config: AppRuntimeConfig) -> AppRuntimeConfig {
 fn normalize_mode(mode: AppMode) -> AppMode {
     match mode {
         AppMode::Translate => AppMode::Translate,
+        AppMode::Notes => AppMode::Notes,
         AppMode::Respond { policy } => {
             let mut seen: Vec<String> = Vec::new();
             let host_names = policy
@@ -439,7 +456,7 @@ impl Default for AppRuntimeConfig {
 ///    config).
 /// 7. a `System` audio source must not name the loopback capture device as
 ///    its player, or playback would re-enter capture.
-/// 8. translate mode has nothing more to check; a respond `mode` must
+/// 8. translate and notes have nothing more to check; a respond `mode` must
 ///    name at least one non-blank host and never err looser than v1
 ///    (`allow_commitments` must stay `false`, while
 ///    `answer_questions_only` and `require_name` must stay `true`).
@@ -1392,6 +1409,14 @@ mod tests {
     }
 
     #[test]
+    fn audio_source_labels_match_the_json_names() {
+        for source in [AudioSource::Mic, AudioSource::System] {
+            let json = serde_json::to_string(&source).expect("source serializes");
+            assert_eq!(json, format!("\"{}\"", source.as_label()));
+        }
+    }
+
+    #[test]
     fn audio_source_names_parse_case_insensitively() {
         assert_eq!("mic".parse::<AudioSource>().unwrap(), AudioSource::Mic);
         assert_eq!(
@@ -1492,5 +1517,46 @@ mod tests {
             normalize_runtime_config(cfg).audio_source,
             AudioSource::System
         );
+    }
+
+    // ---- notes mode ---------------------------------------------------
+
+    #[test]
+    fn default_mode_is_translate() {
+        assert_eq!(AppRuntimeConfig::default().mode, AppMode::Translate);
+    }
+
+    #[test]
+    fn notes_mode_is_valid_without_a_host() {
+        let cfg = AppRuntimeConfig {
+            mode: AppMode::Notes,
+            ..AppRuntimeConfig::default()
+        };
+        assert!(validate_runtime_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn notes_mode_round_trips_as_kind_notes() {
+        let cfg = AppRuntimeConfig {
+            mode: AppMode::Notes,
+            ..AppRuntimeConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serializes");
+        assert!(
+            json.contains(r#""mode":{"kind":"notes"}"#),
+            "notes must serialize as a kind tag, got: {json}"
+        );
+        let back: AppRuntimeConfig = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back.mode, AppMode::Notes);
+        assert!(validate_runtime_config(&back).is_ok());
+    }
+
+    #[test]
+    fn normalize_leaves_notes_mode_unchanged() {
+        let cfg = AppRuntimeConfig {
+            mode: AppMode::Notes,
+            ..AppRuntimeConfig::default()
+        };
+        assert_eq!(normalize_runtime_config(cfg).mode, AppMode::Notes);
     }
 }

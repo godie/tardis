@@ -13,6 +13,7 @@
 //! prompt and acting rule. Both the `Transcriber` and `Processor` traits
 //! stay audio-agnostic; only `pipeline` imports CPAL.
 
+mod date_words;
 pub mod decision;
 pub mod guard;
 pub mod llm;
