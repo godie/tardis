@@ -55,6 +55,9 @@ use anyhow::{Context, Result, anyhow};
 use cpal::traits::StreamTrait;
 
 fn main() -> Result<()> {
+    if let Some(result) = transcription::whisper_worker::maybe_run() {
+        return result;
+    }
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         None | Some("devices") => run_devices(),
@@ -231,16 +234,18 @@ fn run_settings_default() -> Result<()> {
 /// - `0` — file loaded and validated successfully. The
 ///   resolved values are printed so the operator can confirm
 ///   which provider / language pair the file pins.
-/// - `1` — any error (invalid JSON, validation failure, FS
-///   I/O other than "file not found"). The original
+/// - `1` — the path is missing, or the file failed to parse,
+///   failed validation, or hit another I/O error. The original
 ///   `SettingsStoreError` is preserved in the error output so
-///   the operator can tell parse errors from out-of-bounds
-///   threshold errors without re-running the command.
+///   the operator can tell a missing file from a parse error
+///   or an out-of-bounds threshold without re-running the
+///   command.
 ///
-/// Mirrors the validation the Tauri shell's
-/// `load_runtime_settings` command runs, so a config that
-/// passes here will also be accepted by the UI on next
-/// launch.
+/// A file that passes here is one the Tauri shell's
+/// `load_runtime_settings` command will accept on next launch.
+/// That command still returns the default config when its own
+/// settings file is absent. This command reports a missing path
+/// as an error.
 fn run_settings_validate() -> Result<()> {
     let path = std::env::args().nth(2).ok_or_else(|| {
         anyhow!(
@@ -249,7 +254,7 @@ fn run_settings_validate() -> Result<()> {
         )
     })?;
     let path_buf = std::path::PathBuf::from(&path);
-    match settings_store::load_from_path_or_default(&path_buf) {
+    match settings_store::load_from_path(&path_buf) {
         Ok(cfg) => {
             println!("valid: {path}");
             println!("transcription_provider: {}", cfg.transcription_provider);
@@ -498,10 +503,6 @@ fn run_session_export_demo() -> Result<()> {
         if let AppEvent::StatusChanged(AppStatus::Stopped) = event {
             session.ended_at = Some(timestamp_label());
         }
-        match event {
-            AppEvent::Error(_) => eprintln!("{}", format_app_event_for_console(event)),
-            _ => println!("{}", format_app_event_for_console(event)),
-        }
     }
 
     let export_dir = session_store::session_export_dir(&platform_data_dir()?);
@@ -533,19 +534,19 @@ fn run_session_export_demo() -> Result<()> {
 fn platform_data_dir() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        return Ok(require_env(
+        Ok(require_env(
             "HOME",
             "HOME is not set; cannot resolve the per-user data directory",
         )?
         .join("Library")
-        .join("Application Support"));
+        .join("Application Support"))
     }
     #[cfg(windows)]
     {
-        return require_env(
+        require_env(
             "APPDATA",
             "APPDATA is not set; cannot resolve the per-user data directory",
-        );
+        )
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -783,6 +784,7 @@ fn run_live_local_transcribe() -> Result<()> {
     validate_runtime_config(&config).map_err(|e| anyhow!("invalid session config: {e}"))?;
     transcription::live_local::run_live_local_transcription_with_config_and_events(
         config,
+        std::path::Path::new(config::LIVE_CHUNKS_DIR),
         Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
         None,
         |event| {
@@ -903,23 +905,23 @@ fn run_local_transcribe_file() -> Result<()> {
     println!("provider: {}", provider.name());
     println!("transcribing...\n");
 
-    match provider.transcribe(&path) {
-        Ok(text) => {
+    match provider.transcribe(&path, None) {
+        Ok(Some(text)) => {
             println!("transcript:");
             println!("{}", text);
             Ok(())
         }
+        Ok(None) => Err(anyhow!("transcription cancelled without a stop signal")),
         Err(e) => Err(e),
     }
 }
 
 // ===== Unit tests ========================================================
 
-#[cfg(test)]
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
 mod tests {
     use super::*;
 
-    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn linux_data_dir_prefers_an_absolute_xdg_dir() {
         assert_eq!(
@@ -931,7 +933,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn linux_data_dir_ignores_a_relative_xdg_dir() {
         // A relative XDG_DATA_HOME is invalid per XDG and would point into
@@ -945,7 +946,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn linux_data_dir_refuses_two_relative_values() {
         assert_eq!(

@@ -63,72 +63,78 @@ pub struct SessionExportPaths {
 
 /// Write `session` under `dir` in both formats and return the paths.
 ///
-/// File names come from
-/// [`crate::app::session_export::default_session_filename`], which makes
-/// a second export of the same `session_id` replace the first rather than
-/// pile up files. Both writers create `dir` (owner-only on Unix) before
-/// writing.
+/// A repeat export replaces the files for the same ID. Both files are
+/// staged before publication and each replacement is atomic. The pair
+/// is not a transaction: a failure during the second rename can leave
+/// the first format updated.
 pub fn export_session(session: &TranscriptSession, dir: &Path) -> AnyhowResult<SessionExportPaths> {
     let paths = SessionExportPaths {
         json: dir.join(default_session_filename(&session.session_id, "json")),
         text: dir.join(default_session_filename(&session.session_id, "txt")),
     };
-    save_session_json_to_file(session, &paths.json)?;
-    save_session_text_to_file(session, &paths.text)?;
+    let json = session_to_json(session).context("rendering JSON export")?;
+    let text = session_to_plain_text(session);
+    create_private_dir(dir).with_context(|| format!("preparing {}", dir.display()))?;
+    for path in [&paths.json, &paths.text] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => anyhow::bail!(
+                "export destination {} is not a regular file",
+                path.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
+        }
+    }
+    let json = StagedExport::write(dir, json.as_bytes()).context("staging JSON export")?;
+    let text = StagedExport::write(dir, text.as_bytes()).context("staging text export")?;
+    json.publish(&paths.json)?;
+    text.publish(&paths.text)?;
     Ok(paths)
 }
 
-/// Write `session` to `path` as pretty JSON.
-///
-/// Pipeline:
-/// 1. Render via [`session_to_json`] (no FS).
-/// 2. Create the parent directory if missing (owner-only on Unix).
-/// 3. Write the bytes (no atomic rename today — the session
-///    export is a fresh file, not an in-place overwrite, so a
-///    torn-write risk surfaces only for a "export to an
-///    existing file" path, which the UI flow does not
-///    currently offer).
-///
-/// Errors are wrapped with context so the operator can tell
-/// whether the failure was the formatter (rare), the FS
-/// permissions, or a missing parent dir.
-pub fn save_session_json_to_file(session: &TranscriptSession, path: &Path) -> AnyhowResult<()> {
-    let json = session_to_json(session)
-        .context("failed to render TranscriptSession to JSON for export")?;
-    write_with_parents(path, json.as_bytes())
-        .with_context(|| format!("failed to write JSON export to {}", path.display()))
-}
+struct StagedExport(Option<PathBuf>);
 
-/// Write `session` to `path` as plain text.
-///
-/// Pipeline mirrors [`save_session_json_to_file`]. Errors are
-/// wrapped with context.
-pub fn save_session_text_to_file(session: &TranscriptSession, path: &Path) -> AnyhowResult<()> {
-    let text = session_to_plain_text(session);
-    write_with_parents(path, text.as_bytes())
-        .with_context(|| format!("failed to write plain-text export to {}", path.display()))
-}
+impl StagedExport {
+    fn write(dir: &Path, bytes: &[u8]) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Internal: create `path.parent()` if missing, then write `bytes`.
-///
-/// Split out so both `save_session_*` helpers share the same
-/// create-parent-then-write pipeline. Returns `io::Result` so
-/// the public wrappers can attach anyhow context.
-fn write_with_parents(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // An empty parent means the path is a bare filename: no
-    // create-parent-then-write needed.
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        create_private_dir(parent)?;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let path = dir.join(format!(
+                ".export-{}-{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = match crate::private_fs::create_new_private_file(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            };
+            let staged = Self(Some(path));
+            let result = crate::private_fs::restrict_handle(&file)
+                .and_then(|()| file.write_all(bytes))
+                .and_then(|()| file.sync_all());
+            drop(file);
+            result?;
+            return Ok(staged);
+        }
     }
-    let mut f = create_private_file(path)?;
-    f.write_all(bytes)?;
-    // `sync_all` keeps the export readable even if the OS
-    // crashes moments later. Mirrors the atomic-write posture
-    // of `app::settings_store::save_to_path`.
-    f.sync_all()?;
-    Ok(())
+
+    fn publish(mut self, destination: &Path) -> AnyhowResult<()> {
+        fs::rename(self.0.as_ref().expect("staged export"), destination)
+            .with_context(|| format!("publishing {}", destination.display()))?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedExport {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Create the leaf directory owner-only on Unix; ordinary mode elsewhere.
@@ -164,34 +170,13 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(path)
-    }
-}
-
-/// Create (or truncate) the export file owner-only on Unix.
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        const PRIVATE_FILE_MODE: u32 = 0o600;
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(PRIVATE_FILE_MODE)
-            .open(path)?;
-        // Tighten the handle, not the path: an existing file from an older
-        // release may still carry the umask mode.
-        file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
+        fs::create_dir_all(path)?;
+        if !fs::symlink_metadata(path)?.is_dir() {
+            return Err(std::io::Error::other(
+                "export path is not a plain directory",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -331,6 +316,65 @@ mod tests {
             .filter_map(Result::ok)
             .count();
         assert_eq!(count, 2, "one JSON + one text file, got {count}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn distinct_ids_keep_separate_exports() {
+        let dir = fresh_temp_dir("distinct_ids");
+        let mut session = sample_session();
+        session.session_id = "a/b".into();
+        let first = export_session(&session, &dir).unwrap();
+        session.session_id = "a_b".into();
+        let second = export_session(&session, &dir).unwrap();
+        assert_ne!(first.json, second.json);
+        assert_ne!(first.text, second.text);
+        let parsed: TranscriptSession =
+            serde_json::from_slice(&fs::read(first.json).unwrap()).unwrap();
+        assert_eq!(parsed.session_id, "a/b");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn unavailable_text_destination_leaves_previous_json_untouched() {
+        let dir = fresh_temp_dir("failed_text");
+        let mut session = sample_session();
+        let paths = export_session(&session, &dir).unwrap();
+        let previous = fs::read(&paths.json).unwrap();
+        fs::remove_file(&paths.text).unwrap();
+        fs::create_dir(&paths.text).unwrap();
+        session.entries.clear();
+
+        assert!(export_session(&session, &dir).is_err());
+        assert_eq!(fs::read(&paths.json).unwrap(), previous);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_destination_is_refused_without_touching_target() {
+        let dir = fresh_temp_dir("symlink_destination");
+        let target = dir.join("unrelated");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("session_demo.txt")).unwrap();
+
+        assert!(export_session(&sample_session(), &dir).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!dir.join("session_demo.json").exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn hardlink_destination_is_replaced_without_touching_target() {
+        let dir = fresh_temp_dir("hardlink_destination");
+        let target = dir.join("unrelated");
+        fs::write(&target, "keep").unwrap();
+        fs::hard_link(&target, dir.join("session_demo.json")).unwrap();
+
+        let paths = export_session(&sample_session(), &dir).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert_ne!(fs::read_to_string(paths.json).unwrap(), "keep");
         cleanup(&dir);
     }
 

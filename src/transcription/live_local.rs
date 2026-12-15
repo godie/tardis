@@ -38,8 +38,6 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,12 +58,11 @@ use crate::audio::endpoint::{self, EndpointConfig, EndpointDecision, EndpointSta
 use crate::audio::gate::{HalfDuplexGate, playback_backlog};
 use crate::audio::player::{CountingPlayer, CpalPlayer, Player};
 use crate::audio::volume::calculate_average_volume;
-use crate::config;
+use crate::private_fs;
 use crate::processor::build_processor;
-use crate::processor::processor::{ProcessMode, Processor};
+use crate::processor::processor::{Output, ProcessMode, Processor};
 use crate::synthesis::{AudioChunk, Speech, Synthesizer, build_synthesizer, chunk_duration_ms};
-use crate::transcription;
-use crate::transcription::LocalTranscriptionProvider;
+use crate::transcription::{self, LiveStop, LocalTranscriptionProvider};
 
 // ===== Pure helpers (unit-tested) ========================================
 
@@ -89,6 +86,51 @@ pub fn format_live_utterance_filename(utterance_index: usize) -> String {
 /// Equal-to-threshold returns `false`.
 pub fn should_transcribe_chunk(volume: f32, threshold: f32) -> bool {
     activity::is_speech_like(volume, threshold)
+}
+
+/// May this processed output reach synthesis?
+///
+/// Respond mode fails closed. v1 has no host-approval step, so the
+/// configured mode decides, not the output's own label: a processor that
+/// mislabels or fails to block a respond reply still cannot speak it.
+/// Translate output follows the guard's verdict, where `blocked == None`
+/// means allowed.
+fn output_may_be_synthesized(mode: &ProcessMode, output: &Output) -> bool {
+    !matches!(mode, ProcessMode::Respond { .. }) && output.blocked.is_none()
+}
+
+/// Can this session make a sound?
+///
+/// A dry run and respond mode both stay silent: respond replies are
+/// screen-only until the host can approve one, so the player must not be
+/// opened and a missing output device cannot stop the session before the
+/// first transcript. Translate is the only mode that reaches the speakers.
+fn playback_can_occur(mode: &AppMode, dry_run: bool) -> bool {
+    !dry_run && !matches!(mode, AppMode::Respond { .. })
+}
+
+/// Synthesize an output only after the fail-closed gate allows it.
+///
+/// The runner calls this, and so do the tests: the gate and the
+/// synthesizer call it guards are then one unit, so reverting the gate
+/// fails a test instead of silently speaking a reply.
+fn synthesize_output(
+    mode: &ProcessMode,
+    output: &Output,
+    synthesizer: &dyn Synthesizer,
+    target_language: &str,
+) -> Result<Option<(Speech, AudioChunk)>> {
+    if !output_may_be_synthesized(mode, output) {
+        return Ok(None);
+    }
+    let speech = Speech {
+        text: output.text.clone(),
+        language: target_language.to_string(),
+    };
+    match synthesizer.synthesize(&speech)? {
+        Some(chunk) => Ok(Some((speech, chunk))),
+        None => Ok(None),
+    }
 }
 
 /// Format a readable status line containing the utterance index and a
@@ -116,8 +158,7 @@ pub enum StopCause {
     /// The CLI timer ran out: flush the last turn.
     TimerExpired,
     /// The user pressed Stop (or the shell shut the session down): drop it.
-    /// One more transcription + model request after cancellation would make
-    /// shutdown take another full timeout for audio the user just stopped.
+    /// Do not start another request after cancelling the in-flight one.
     StopSignal,
 }
 
@@ -178,21 +219,26 @@ pub fn stop_flush(
 ///   existing CLI / Tauri contract) so a long-running Tauri
 ///   session can pass `None` while a finite CLI smoke test
 ///   passes `Some(10)`.
-/// * `should_stop` — optional shared stop flag. When `Some`,
-///   the loop checks this flag each tick and exits cleanly
-///   when it becomes `true`. When `None`, the loop exits via
-///   the elapsed-time check (which is itself gated by
-///   `seconds`).
+/// * `should_stop` — optional stop signal and Whisper worker executable.
+///   The flag stops capture and cancels an in-flight Whisper request.
+///   Without it, the loop exits via the elapsed-time check.
 /// * `on_event` — callback invoked for every [`AppEvent`] the
 ///   runner produces (`StatusChanged`, `Transcript`,
 ///   `Translation`, `Speech`, `Error`). Must be `Send + Sync + 'static`
 ///   so it can be called from the capture thread when invoked
 ///   from a Tauri context where the closure's captured
 ///   `AppHandle` is also `Send + Sync`.
+/// * `output_dir` — directory the per-utterance WAVs are written to. The
+///   caller owns the choice: the CLI passes its relative
+///   [`crate::config::LIVE_CHUNKS_DIR`], while the Tauri shell passes a
+///   directory under the per-user app-data path so a packaged app never
+///   depends on the working directory. Created if missing, and removed
+///   again when the session leaves it empty.
 pub fn run_live_local_transcription_with_config_and_events<F>(
     config: AppRuntimeConfig,
+    output_dir: &Path,
     seconds: Option<u64>,
-    should_stop: Option<Arc<AtomicBool>>,
+    should_stop: Option<LiveStop<'_>>,
     on_event: F,
 ) -> Result<()>
 where
@@ -208,8 +254,8 @@ where
 
     let provider_name = config.transcription_provider.clone();
 
-    let output_dir = config::LIVE_CHUNKS_DIR;
-    fs::create_dir_all(output_dir).with_context(|| format!("create output dir {output_dir}"))?;
+    private_fs::create_private_dir(output_dir)
+        .with_context(|| format!("prepare private output dir {}", output_dir.display()))?;
 
     let provider = transcription::build_provider(&provider_name)?;
     println!("provider: {}", provider.name());
@@ -233,11 +279,14 @@ where
     // echo check below compares it with the actual capture device; the mock
     // and dry-run players open nothing, so they leave it `None`.
     let mut player_label: Option<String> = None;
-    let mut player: Box<dyn Player> = if config.dry_run {
-        // A dry run decides and renders but never makes a sound: the
-        // counting sink keeps the event stream honest while the room
-        // stays silent.
-        println!("playback:  dry run (counted, silent)");
+    let mut player: Box<dyn Player> = if !playback_can_occur(&config.mode, config.dry_run) {
+        // A dry run and respond mode both stay silent: the counting sink
+        // keeps the event stream honest while the room stays silent.
+        if config.dry_run {
+            println!("playback:  dry run (counted, silent)");
+        } else {
+            println!("output:    silent player (respond mode stays on screen)");
+        }
         Box::new(CountingPlayer::new())
     } else {
         match config.synthesizer_provider.as_str() {
@@ -321,7 +370,7 @@ where
         config.max_utterance_ms,
         endpoint::frames_for_ms(config.max_utterance_ms, config.chunk_duration_ms),
     );
-    println!("output:  {output_dir}/");
+    println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
         None => println!("duration: until stopped\n"),
@@ -367,7 +416,7 @@ where
     // Duration of one drained/captured frame batch, for the gate's tail.
     let captured_ms = chunk_size as u64 * 1_000 / (sample_rate as u64 * channels as u64);
     let target_lang = config.target_language.clone();
-    let has_stop_signal = should_stop.is_some();
+    let stop_requested = || should_stop.as_ref().is_some_and(LiveStop::requested);
 
     // Playback plumbing and the per-utterance stages are grouped so the loop
     // can flush an utterance both mid-session and at teardown without
@@ -384,6 +433,7 @@ where
     };
     let stages = UtteranceStages {
         provider: provider.as_ref(),
+        should_stop: should_stop.as_ref(),
         provider_name: &provider_name,
         processor: processor.as_ref(),
         process_mode: &process_mode,
@@ -396,36 +446,27 @@ where
         target_language: &target_lang,
     };
 
-    loop {
-        // Exit conditions: either the timer expires (CLI mode) or
-        // the stop signal was set (Tauri mode). When `seconds` is
-        // `None`, the time path is skipped and only the stop signal
-        // can break the loop; when `should_stop` is `Some`, the
-        // time path is bypassed so a long-running Tauri session
-        // with both parameters exits exclusively on the stop flag.
-        if !has_stop_signal
-            && let Some(d) = total_duration
-            && start.elapsed() >= d
-        {
-            break;
-        }
-        if let Some(ref flag) = should_stop
-            && flag.load(Ordering::Relaxed)
-        {
-            break;
-        }
-
-        thread::sleep(tick);
-
-        while let Some(samples) = mic.next_chunk(chunk_size) {
-            let avg_volume = calculate_average_volume(&samples);
+    let limit = SessionLimit {
+        started: start,
+        total_duration,
+        should_stop: should_stop.as_ref(),
+    };
+    // Checked before every pull, not only once the buffer runs dry.
+    // A source that always has another chunk never leaves `next_chunk`,
+    // so a check that sits outside that loop never runs again.
+    drain_chunks_until_session_ends(
+        || mic.next_chunk(chunk_size),
+        tick,
+        &limit,
+        |samples| {
+            let avg_volume = calculate_average_volume(samples);
             let is_speech = should_transcribe_chunk(avg_volume, threshold);
 
             // The frame that closes an utterance belongs to it, so buffer
             // before deciding. A non-speech frame outside an utterance is
             // never buffered: silence alone must not accumulate.
             if endpoint_state.is_open() || is_speech {
-                pending_samples.extend_from_slice(&samples);
+                pending_samples.extend_from_slice(samples);
             }
 
             match endpoint::advance(&mut endpoint_state, is_speech, &endpoint_config) {
@@ -448,11 +489,9 @@ where
                     // Stop was pressed while this utterance was queued: do
                     // not start another (possibly slow) model request after
                     // cancellation. The audio is dropped, not flushed.
-                    if let Some(ref flag) = should_stop
-                        && flag.load(Ordering::Relaxed)
-                    {
+                    if stop_requested() {
                         pending_samples.clear();
-                        break;
+                        return Ok(ChunkDrain::Stop);
                     }
                     utterance_index += 1;
                     let utterance = std::mem::take(&mut pending_samples);
@@ -464,16 +503,15 @@ where
                     }
                 }
             }
-        }
-    }
+            Ok(ChunkDrain::Continue)
+        },
+    )?;
 
     // Capture can stop mid-utterance. A timer-driven end (CLI) flushes the
     // last turn so it is not silently dropped; an explicit Stop drops it,
     // because the user asked the session to end and a queued utterance
     // would make shutdown wait for another full model timeout.
-    let stop_cause = if let Some(ref flag) = should_stop
-        && flag.load(Ordering::Relaxed)
-    {
+    let stop_cause = if stop_requested() {
         StopCause::StopSignal
     } else {
         StopCause::TimerExpired
@@ -580,12 +618,13 @@ impl Speaker<'_> {
 /// the sequence.
 struct UtteranceStages<'a, F> {
     provider: &'a dyn LocalTranscriptionProvider,
+    should_stop: Option<&'a LiveStop<'a>>,
     provider_name: &'a str,
     processor: &'a dyn Processor,
     process_mode: &'a ProcessMode,
     synthesizer: &'a dyn Synthesizer,
     on_event: &'a F,
-    output_dir: &'a str,
+    output_dir: &'a Path,
     sample_rate: u32,
     channels: u16,
     chunk_duration_ms: u64,
@@ -608,7 +647,7 @@ where
         speaker: &mut Speaker<'_>,
     ) -> Result<bool> {
         let filename = format_live_utterance_filename(utterance_index);
-        let wav_path = Path::new(self.output_dir).join(&filename);
+        let wav_path = self.output_dir.join(&filename);
 
         write_chunk_wav(&wav_path, samples, self.channels, self.sample_rate)
             .with_context(|| format!("write live utterance WAV {}", wav_path.display()))?;
@@ -654,8 +693,15 @@ where
         speaker: &mut Speaker<'_>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
-        match self.provider.transcribe(&wav_path_str) {
-            Ok(text) => {
+        let result = self.provider.transcribe(&wav_path_str, self.should_stop);
+        // Stop may race with a reply already in the pipe. Do not start
+        // downstream work or report a provider error for a discarded turn.
+        if self.should_stop.is_some_and(LiveStop::requested) {
+            return false;
+        }
+        match result {
+            Ok(None) => false,
+            Ok(Some(text)) => {
                 (self.on_event)(build_transcript_event(
                     utterance_index,
                     text.clone(),
@@ -673,24 +719,21 @@ where
                         // visible on screen.
                         (self.on_event)(build_output_event(utterance_index, &output));
 
-                        // A blocked reply (layer a suggestion or layer b
-                        // refusal) is shown and never synthesized. Return
-                        // false: no speaker time was consumed, so the
-                        // caller must keep listening.
-                        if output.blocked.is_some() {
-                            return false;
-                        }
-
-                        // The three-way contract, same split the
-                        // processor has: `Ok(None)` is deliberate
+                        // A blocked reply (layer a suggestion, layer b
+                        // refusal, or an unapproved respond answer) is
+                        // shown and never synthesized. Return false: no
+                        // speaker time was consumed, so the caller must
+                        // keep listening. The three-way contract, same
+                        // split the processor has: `Ok(None)` is deliberate
                         // silence (nothing to speak), `Err` is a real
                         // failure the user must see, never silence.
-                        let speech = Speech {
-                            text: output.text,
-                            language: self.target_language.to_string(),
-                        };
-                        match self.synthesizer.synthesize(&speech) {
-                            Ok(Some(chunk)) => {
+                        match synthesize_output(
+                            self.process_mode,
+                            &output,
+                            self.synthesizer,
+                            self.target_language,
+                        ) {
+                            Ok(Some((speech, chunk))) => {
                                 let duration_ms = chunk_duration_ms(&chunk);
                                 (self.on_event)(build_speech_event(
                                     utterance_index,
@@ -770,11 +813,72 @@ fn discard_blocked_capture(
     }
 }
 
+/// When the capture loop should leave.
+///
+/// A stop flag, when the caller supplied one, is the only way out: the
+/// timer is ignored, which is how a Tauri session runs until Stop. With
+/// no flag, `total_duration` is the window.
+struct SessionLimit<'a> {
+    started: Instant,
+    total_duration: Option<Duration>,
+    should_stop: Option<&'a LiveStop<'a>>,
+}
+
+impl SessionLimit<'_> {
+    fn reached(&self) -> bool {
+        if let Some(stop) = self.should_stop {
+            return stop.requested();
+        }
+        self.total_duration
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+    }
+}
+
+/// What one captured chunk told the drain to do next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkDrain {
+    /// Keep pulling chunks.
+    Continue,
+    /// Stop pulling. Stop was pressed before a model request, and the
+    /// outer check then ends the session.
+    Stop,
+}
+
+/// Pull chunks until the session limit or until `next_chunk` runs dry.
+///
+/// The limit has to be read before every pull. A source that never
+/// returns `None` stays inside the pull loop, and a check that runs only
+/// before that loop never gets another turn.
+fn drain_chunks_until_session_ends(
+    mut next_chunk: impl FnMut() -> Option<Vec<f32>>,
+    tick: Duration,
+    limit: &SessionLimit<'_>,
+    mut on_chunk: impl FnMut(&[f32]) -> Result<ChunkDrain>,
+) -> Result<()> {
+    loop {
+        if limit.reached() {
+            break;
+        }
+        thread::sleep(tick);
+        while !limit.reached() {
+            let Some(samples) = next_chunk() else {
+                break;
+            };
+            if on_chunk(&samples)? == ChunkDrain::Stop {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ===== Unit tests ========================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::processor::OutputKind;
+    use crate::synthesis::MockSynthesizer;
 
     // ---- format_live_utterance_filename --------------------------------
 
@@ -811,6 +915,141 @@ mod tests {
     #[test]
     fn should_transcribe_above_threshold_returns_true() {
         assert!(should_transcribe_chunk(0.02_f32, 0.01_f32));
+    }
+
+    // ---- output_may_be_synthesized -------------------------------------
+
+    fn translate_mode() -> ProcessMode {
+        ProcessMode::Translate {
+            source_language: "es".to_string(),
+            target_language: "es".to_string(),
+        }
+    }
+
+    fn respond_mode() -> ProcessMode {
+        ProcessMode::Respond {
+            source_language: "es".to_string(),
+            target_language: "es".to_string(),
+            policy: crate::processor::RespondPolicy::default(),
+        }
+    }
+
+    fn output(kind: OutputKind, blocked: Option<crate::processor::BlockReason>) -> Output {
+        Output {
+            kind,
+            source_text: "hola".to_string(),
+            text: "hola".to_string(),
+            source_language: "es".to_string(),
+            target_language: "es".to_string(),
+            is_final: true,
+            blocked,
+        }
+    }
+
+    #[test]
+    fn unblocked_translate_output_may_be_synthesized() {
+        assert!(output_may_be_synthesized(
+            &translate_mode(),
+            &output(OutputKind::Translate, None)
+        ));
+    }
+
+    #[test]
+    fn blocked_translate_output_may_not_be_synthesized() {
+        assert!(!output_may_be_synthesized(
+            &translate_mode(),
+            &output(
+                OutputKind::Translate,
+                Some(crate::processor::BlockReason::Money)
+            )
+        ));
+    }
+
+    /// A processor that forgets its own block, or labels a respond reply as
+    /// a translation, must not get it onto the speakers either.
+    #[test]
+    fn respond_mode_may_never_reach_synthesis() {
+        assert!(!output_may_be_synthesized(
+            &respond_mode(),
+            &output(OutputKind::Respond, None)
+        ));
+        assert!(!output_may_be_synthesized(
+            &respond_mode(),
+            &output(
+                OutputKind::Respond,
+                Some(crate::processor::BlockReason::ApprovalRequired)
+            )
+        ));
+        assert!(!output_may_be_synthesized(
+            &respond_mode(),
+            &output(OutputKind::Translate, None)
+        ));
+    }
+
+    // ---- synthesize_output ---------------------------------------------
+
+    #[test]
+    fn an_allowed_translate_output_is_synthesized() {
+        let rendered = synthesize_output(
+            &translate_mode(),
+            &output(OutputKind::Translate, None),
+            &MockSynthesizer::new(),
+            "es",
+        )
+        .expect("the mock synthesizer never fails");
+        assert!(rendered.is_some());
+    }
+
+    #[test]
+    fn a_blocked_translate_output_is_not_synthesized() {
+        let rendered = synthesize_output(
+            &translate_mode(),
+            &output(
+                OutputKind::Translate,
+                Some(crate::processor::BlockReason::Money),
+            ),
+            &MockSynthesizer::new(),
+            "es",
+        )
+        .expect("the mock synthesizer never fails");
+        assert!(rendered.is_none());
+    }
+
+    /// The regression Qodo named: this drives the runner's own synthesis
+    /// call with an unblocked respond output, so reverting the gate to
+    /// `output.blocked.is_some()` makes this fail.
+    #[test]
+    fn an_unblocked_respond_output_is_not_synthesized() {
+        let rendered = synthesize_output(
+            &respond_mode(),
+            &output(OutputKind::Respond, None),
+            &MockSynthesizer::new(),
+            "es",
+        )
+        .expect("the mock synthesizer never fails");
+        assert!(rendered.is_none());
+    }
+
+    // ---- playback_can_occur --------------------------------------------
+
+    fn respond_app_mode() -> AppMode {
+        AppMode::Respond {
+            policy: crate::processor::RespondPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn translate_mode_opens_the_player_unless_dry_run() {
+        assert!(playback_can_occur(&AppMode::Translate, false));
+        assert!(!playback_can_occur(&AppMode::Translate, true));
+    }
+
+    /// Screen-only replies must not need an output device, even when the
+    /// user picked Piper.
+    #[test]
+    fn respond_mode_never_opens_the_player() {
+        assert!(!playback_can_occur(&respond_app_mode(), false));
+        assert!(!playback_can_occur(&respond_app_mode(), true));
     }
 
     // ---- live_utterance_status_message ----------------------------------
@@ -957,6 +1196,66 @@ mod tests {
         assert_eq!(
             stop_flush(&state, &cfg, 16_000, StopCause::TimerExpired),
             StopFlush::Speak { frames: 1 }
+        );
+    }
+
+    /// A source that always has another chunk must still end when the
+    /// window elapses. The pull loop used to check the limit only after
+    /// `next_chunk` returned `None`, so this case never returned.
+    ///
+    /// `release` is the test's own bound. `cargo test` waits for every
+    /// spawned thread, so a drain that ignores the limit has to be told
+    /// to return `None` or the process sits there after the assertion
+    /// has already failed.
+    #[test]
+    fn live_capture_stops_at_its_limit_when_the_source_never_drains() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let release = Arc::new(AtomicBool::new(false));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let release_worker = Arc::clone(&release);
+        let pulls_worker = Arc::clone(&pulls);
+
+        let worker = thread::spawn(move || {
+            let limit = SessionLimit {
+                started: Instant::now(),
+                total_duration: Some(Duration::from_millis(50)),
+                should_stop: None,
+            };
+            drain_chunks_until_session_ends(
+                || {
+                    if release_worker.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    pulls_worker.fetch_add(1, Ordering::Relaxed);
+                    Some(vec![0.0; 4])
+                },
+                Duration::from_millis(1),
+                &limit,
+                |_| Ok(ChunkDrain::Continue),
+            )
+        });
+
+        let bound = Duration::from_secs(1);
+        let wait_started = Instant::now();
+        while !worker.is_finished() && wait_started.elapsed() < bound {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !worker.is_finished() {
+            release.store(true, Ordering::Relaxed);
+        }
+        worker
+            .join()
+            .expect("drain thread panicked")
+            .expect("drain returned an error");
+        assert!(
+            !release.load(Ordering::Relaxed),
+            "capture was still pulling chunks after its limit; the test had to stop the source"
+        );
+        assert!(
+            pulls.load(Ordering::Relaxed) >= 2,
+            "the never-draining source should have been pulled more than once"
         );
     }
 }
