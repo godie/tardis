@@ -38,20 +38,9 @@ pub fn validate_reply(reply: &str) -> Guarded {
     let lowered = reply.trim().replace('¿', "").to_lowercase();
     let trimmed = lowered.trim();
 
-    const DATE_WORDS: [&str; 11] = [
-        "mañana",
-        "manana",
-        "tomorrow",
-        "next week",
-        "la semana que viene",
-        "el lunes",
-        "el martes",
-        "el miércoles",
-        "el jueves",
-        "el viernes",
-        "el domingo",
-    ];
-    if DATE_WORDS.iter().any(|word| trimmed.contains(word)) {
+    // Same date list as layer a, so a weekday the decision step catches
+    // cannot slip through in the generated reply.
+    if crate::processor::date_words::contains_date_word(trimmed) {
         reasons.push(BlockReason::Date);
     }
 
@@ -112,6 +101,11 @@ mod tests {
             "I'll have it ready tomorrow",
             ", wait for me next week",
             "The office opens el lunes",
+            "See you on Friday",
+            "Nos vemos el sábado",
+            "Nos vemos el sabado",
+            "See you Wednesday",
+            "Abre el miercoles",
         ] {
             assert!(
                 reasons_of(reply).contains(&BlockReason::Date),

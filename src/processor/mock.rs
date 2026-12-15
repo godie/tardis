@@ -166,6 +166,19 @@ mod tests {
     }
 
     #[test]
+    fn respond_mode_does_not_speak_a_meeting_on_friday() {
+        let output = process_respond("Ana, can we meet on Friday?", "en", "en")
+            .expect("a Friday meeting request surfaces as a suggestion");
+        assert_eq!(output.kind, OutputKind::Respond);
+        assert_eq!(
+            output.blocked,
+            Some(BlockReason::Commitment),
+            "a Friday meeting is a suggestion, never spoken: {:?}",
+            output.text
+        );
+    }
+
+    #[test]
     fn respond_mode_never_speaks_a_commitment_request() {
         let output = process_respond("Ana, can you confirm the price by Friday?", "en", "es")
             .expect("a commitment request surfaces as a suggestion");
