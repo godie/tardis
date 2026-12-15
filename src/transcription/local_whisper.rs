@@ -286,12 +286,21 @@ impl crate::transcription::LocalTranscriptionProvider for LocalWhisperClient {
         "local-whisper (faster-whisper Docker HTTP, OpenAI-compatible)"
     }
 
-    fn transcribe(&self, file_path: &str) -> Result<String> {
-        // Trait method delegates to the inherent public method so the
-        // concrete spec-mandated name (`transcribe_wav_file`) remains
-        // the canonical call-site contract; the trait only adds
-        // interchangeability for future providers.
-        self.transcribe_wav_file(file_path)
+    fn transcribe(
+        &self,
+        file_path: &str,
+        stop: Option<&super::LiveStop<'_>>,
+    ) -> Result<Option<String>> {
+        // Live Stop kills the worker process, which closes the HTTP
+        // connection. File transcription passes None and keeps the
+        // audio-derived deadline in this process. The worker calls
+        // `transcribe_wav_file`, so this arm does not recurse.
+        match stop {
+            Some(stop) => {
+                super::whisper_worker::transcribe(stop.worker_exe, self, file_path, stop.signal)
+            }
+            None => self.transcribe_wav_file(file_path).map(Some),
+        }
     }
 }
 

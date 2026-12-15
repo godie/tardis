@@ -135,9 +135,9 @@ tags is the only change needed; no client code changes.
 The Rust client sizes each request's timeout for that worst case: the
 WAV's audio length × 5, plus a 30-second margin for upload and model
 warm-up. A 15 s utterance therefore allows 105 s, and a 60 s file allows
-330 s. Stop is not a cancellation: a transcription already in flight
-finishes before the worker exits, and the request timeout bounds that
-wait.
+330 s. In the desktop app, Stop closes the client connection for an
+in-flight live transcription without waiting for its deadline. The server
+may still finish inference. File transcription keeps the full deadline.
 
 ## 8. Privacy
 
