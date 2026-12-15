@@ -111,7 +111,7 @@ One Rust crate plus a Tauri crate and a static frontend:
 - `src/processor/` the process stage: `Processor`, the mock, the LLM client,
   the prompt.
 - `src/synthesis/` the `Synthesizer` trait and its mock.
-- `src/app/` config, events, state, orchestration, settings and history.
+- `src/app/` config, events, state, orchestration, settings, history and notes.
 - `src/main.rs` the CLI dispatcher; `src/config.rs` the shared constants.
 - `src-tauri/` the desktop shell: commands, session lifecycle, file paths.
 - `ui/` static HTML/JS/CSS plus the Playwright specs.
@@ -126,9 +126,9 @@ When you add a module, mirror an existing one:
 - **Hardware glue** (CPAL, microphone permission) gets no unit tests. Verify
   it with `cargo run -- <mode>`.
 - **File and path logic** is testable when it is worth pinning: path handling,
-  atomic writes, partial appends. `app::settings_store` and the Tauri history
-  writer prove theirs with temp directories. A pure formatter (`app::history`)
-  needs none: it takes a string and returns one.
+  atomic writes, partial appends. `app::settings_store`, `app::notes`, and
+  the Tauri history writer prove theirs with temp directories. A pure
+  formatter (`app::history`) needs none: it takes a string and returns one.
 
 ## The `app/` layer
 
@@ -136,12 +136,14 @@ When you add a module, mirror an existing one:
 Tauri shell share. It never opens CPAL, Docker or HTTP handles, and it never
 decides a filesystem path.
 
-Two deliberate exceptions, both taking a path from the caller:
+These take a path from the caller and touch the filesystem:
 
 - `settings_store` reads and writes the settings file with an atomic
   write-then-rename.
-- `history` formats JSONL records; the Tauri crate owns the file and writes
-  them.
+- `session_store` writes a finished session export.
+- `notes` appends one Markdown line per utterance and flushes it.
+
+`history` only formats JSONL records. The Tauri crate owns that file.
 
 Anything else in `app/` that reaches for the filesystem is a bug.
 
