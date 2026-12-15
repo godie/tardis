@@ -987,20 +987,11 @@ where
                 // visible on screen.
                 (self.on_event)(build_output_event(utterance_index, &output));
 
-                // A blocked reply (layer a suggestion, layer b
-                // refusal, or an unapproved respond answer) is
-                // shown and never synthesized. Return false: no
-                // speaker time was consumed, so the caller must
-                // keep listening. The three-way contract, same
-                // split the processor has: `Ok(None)` is deliberate
-                // silence (nothing to speak), `Err` is a real
-                // failure the user must see, never silence.
-                match synthesize_output(
-                    process_mode,
-                    &output,
-                    synthesizer,
-                    self.target_language,
-                ) {
+                // A blocked reply, including every respond reply in v1,
+                // is shown and never synthesized. `synthesize_output`
+                // is that gate. Return false: no speaker time was
+                // consumed, so the caller must keep listening.
+                match synthesize_output(process_mode, &output, synthesizer, self.target_language) {
                     Ok(Some((speech, chunk))) => {
                         let duration_ms = chunk_duration_ms(&chunk);
                         (self.on_event)(build_speech_event(
@@ -1075,7 +1066,7 @@ where
         }
         source => source,
     };
-    run_notes_files(config, notes_dir, &[(wav_path, source)], on_event)
+    run_notes_files_with_stop(config, notes_dir, &[(wav_path, source)], None, on_event)
 }
 
 /// Transcribe labeled WAVs in order and append each line before the next.
@@ -1088,6 +1079,75 @@ pub fn run_notes_files<F>(
     config: &AppRuntimeConfig,
     notes_dir: &Path,
     parts: &[(&Path, AudioSource)],
+    on_event: F,
+) -> Result<PathBuf>
+where
+    F: Fn(AppEvent),
+{
+    run_notes_files_with_stop(config, notes_dir, parts, None, on_event)
+}
+
+/// [`run_notes_file`] plus the CLI stop flag.
+///
+/// `--file` blocks inside the provider. The flag is the same one the
+/// Ctrl-C handler sets. A stop before the provider call still ends in
+/// `[status] stopped`. A stop during the call is whatever the provider
+/// does with it; this function still emits `stopped` when the call returns.
+pub fn run_notes_file_with_stop<F>(
+    config: &AppRuntimeConfig,
+    wav_path: &Path,
+    notes_dir: &Path,
+    should_stop: Option<Arc<AtomicBool>>,
+    on_event: F,
+) -> Result<PathBuf>
+where
+    F: Fn(AppEvent),
+{
+    let source = match config.audio_source {
+        AudioSource::Both => {
+            anyhow::bail!(
+                "--source both needs --file for the microphone and --remote-file for system audio"
+            )
+        }
+        source => source,
+    };
+    run_notes_files_with_stop(
+        config,
+        notes_dir,
+        &[(wav_path, source)],
+        should_stop,
+        on_event,
+    )
+}
+
+/// Same as [`run_notes_files`], and the stop flag the Ctrl-C handler sets.
+pub fn run_notes_files_with_stop<F>(
+    config: &AppRuntimeConfig,
+    notes_dir: &Path,
+    parts: &[(&Path, AudioSource)],
+    should_stop: Option<Arc<AtomicBool>>,
+    on_event: F,
+) -> Result<PathBuf>
+where
+    F: Fn(AppEvent),
+{
+    let provider = transcription::build_provider(&config.transcription_provider)?;
+    run_notes_file_with(
+        config,
+        notes_dir,
+        parts,
+        provider.as_ref(),
+        should_stop,
+        on_event,
+    )
+}
+
+fn run_notes_file_with<F>(
+    config: &AppRuntimeConfig,
+    notes_dir: &Path,
+    parts: &[(&Path, AudioSource)],
+    provider: &dyn crate::transcription::LocalTranscriptionProvider,
+    should_stop: Option<Arc<AtomicBool>>,
     on_event: F,
 ) -> Result<PathBuf>
 where
@@ -1109,7 +1169,6 @@ where
             anyhow::bail!("no such WAV: {}", wav_path.display());
         }
     }
-    let provider = transcription::build_provider(&config.transcription_provider)?;
     println!("provider: {}", provider.name());
     println!("mode:    notes (transcript only; processor and synthesizer are not used)");
     let mut notes = NotesWriter::create_session(notes_dir, SystemTime::now())
@@ -1117,6 +1176,13 @@ where
     println!("notes:   {}", notes.path().display());
     let started = Instant::now();
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
+    if should_stop
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        on_event(AppEvent::StatusChanged(AppStatus::Stopped));
+        return Ok(notes.path().to_path_buf());
+    }
     for (offset, (wav_path, source)) in parts.iter().enumerate() {
         let index = offset + 1;
         println!("file:    {}", wav_path.display());
@@ -2594,6 +2660,77 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stand-in for local-whisper: blocks in `transcribe` until the stop
+    /// flag flips, the way a Ctrl-C arrives during the HTTP call.
+    struct StoppingWhisper {
+        stop: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+    }
+
+    impl crate::transcription::LocalTranscriptionProvider for StoppingWhisper {
+        fn name(&self) -> &'static str {
+            "local-whisper"
+        }
+
+        fn transcribe(&self, _file_path: &str) -> Result<String> {
+            self.started.store(true, Ordering::SeqCst);
+            while !self.stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::bail!("interrupted by stop")
+        }
+    }
+
+    #[test]
+    fn stop_during_local_whisper_file_prints_stopped() {
+        let dir = fresh_dir("whisper-stop");
+        let wav = write_one_second_wav(&dir);
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let provider = StoppingWhisper {
+            stop: Arc::clone(&stop),
+            started: Arc::clone(&started),
+        };
+        let stop_for_ctrlc = Arc::clone(&stop);
+        let started_for_ctrlc = Arc::clone(&started);
+        thread::spawn(move || {
+            while !started_for_ctrlc.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            stop_for_ctrlc.store(true, Ordering::SeqCst);
+        });
+        let config = AppRuntimeConfig {
+            transcription_provider: "local-whisper".to_string(),
+            mode: AppMode::Notes,
+            ..notes_config()
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        run_notes_file_with(
+            &config,
+            &dir,
+            &[(&wav, AudioSource::Mic)],
+            &provider,
+            Some(Arc::clone(&stop)),
+            |event| events.lock().expect("events").push(event),
+        )
+        .expect("file run returns after stop");
+
+        assert!(
+            started.load(Ordering::SeqCst),
+            "stop must arrive during the whisper call"
+        );
+        let events = events.lock().expect("events");
+        let stopped = events
+            .iter()
+            .find(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped)))
+            .expect("a stopped status");
+        assert_eq!(
+            crate::app::events::format_app_event_for_console(stopped),
+            "[status] stopped"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
