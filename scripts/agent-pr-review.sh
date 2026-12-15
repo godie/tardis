@@ -1,9 +1,10 @@
 #!/bin/bash
-# PR review tick: one open PR (branch feat/agent-*) whose head SHA has not
+# PR review tick: one open PR labeled ready-for-agent-review whose head SHA has not
 # been reviewed yet gets an open-code-review-delegate pass by a headless
 # opencode session, posted as ONE comment-only review under the gh
 # account (godie). Never approves, requests changes, merges or pushes.
-# ponytail: one PR per tick; PR_REVIEW_BRANCH_RE widens scope (e.g. '.*').
+# Re-review after a push: SHA changes, so it is picked up again while the label stays.
+# ponytail: one PR per tick.
 set -u
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RUN_DIR="${REPO_DIR}/output/agent-runs"
@@ -17,11 +18,9 @@ mkdir -p "${RUN_DIR}"; touch "${STATE}"; cd "${REPO_DIR}" || exit 1
 mkdir "${LOCK}" 2>/dev/null || { log "previous review active, skipping"; exit 0; }
 trap 'rm -rf "${LOCK}"' EXIT
 
-re="${PR_REVIEW_BRANCH_RE:-^feat/agent-}"
-row="$(gh pr list --state open --json number,headRefName,headRefOid,baseRefName,isDraft \
+row="$(gh pr list --state open --label ready-for-agent-review --json number,headRefName,headRefOid,baseRefName,isDraft \
   -q '.[] | select(.isDraft|not) | [.number,.headRefName,.headRefOid,.baseRefName]|@tsv' | sort -n |
   while IFS=$'\t' read -r n br sha base; do
-    [[ "$br" =~ $re ]] || continue
     grep -qx "${n}:${sha}" "${STATE}" && continue
     printf '%s\t%s\t%s\n' "$n" "$sha" "$base"; break
   done)"
