@@ -5,7 +5,7 @@
 #   label ready-for-agent  ->  a run claims it (label moves to agent-wip
 #   before any work starts, so a second tick cannot double-fire) -> a
 #   headless opencode session implements it under the repo's rules -> a
-#   PR is opened with `Closes #N`, qodo review capped, nothing merged.
+#   PR is opened with `Closes #N`, labeled ready-for-agent-review, nothing merged.
 #
 # Retry cap: the agent gets two attempts per blocked step inside its
 # session. If the session exits non-zero, the issue gets `agent-stuck`
@@ -279,10 +279,9 @@ Contract, in order:
 3. Implement ONLY what the ticket names. It is a deliberately small ticket: stop as soon as the acceptance criteria pass and every touched helper is covered by the coverage-table rows that now apply.
 4. Run the full validation matrix for the areas you touched (fmt, clippy -D warnings, tests on both crates when Rust files changed, npm run test:e2e when ui changed, plus the manual rows the ticket names that do not need a human). Put the resulting counts in the PR body next to each command, per AGENTS.md.
 5. Open the PR with gh pr create, title conventional-commit, body with the validation matrix, deviations argued (code wins), and \`Closes #${ticket}\`. Never merge: the human decides. Never close the issue directly.
-6. Qodo review loop on the open PR, until clean: after opening it, poll the PR's review comments (\`gh pr view HEAD --json comments\`; reviewer bot account: qodo-code-review) and treat a still-unresolved finding as work to do. For each one: triage against the code — apply the confirmed ones as new commits (fmt, clippy, tests before every push), and dismiss the false ones with the reason in the PR body. Pushing triggers a fresh automated review; wait ~90 seconds after each push before re-reading comments. The loop's goal is zero unresolved findings, not a single pass.
-7. Cap: 3 review rounds maximum. A round that only repeats already-fixed findings does not count as new work; document the dispositions in the PR body. If a confirmed finding is still unresolved at the cap: comment on the ticket with the finding and where it stops, add the agent-stuck label, and exit nonzero.
-8. If the ticket turns out stale (criteria already shipped, PRs already filed, docker container unavailable, tooling missing), say so explicitly in a ticket comment and exit nonzero instead of inventing scope.
-9. Leave the working tree clean (no untracked files left behind).")"
+6. Right after opening the PR, add the label ready-for-agent-review (gh pr edit --add-label ready-for-agent-review). A separate review agent comments on it later; do not wait for or poll any reviewer, and do not retry on review comments.
+7. If the ticket turns out stale (criteria already shipped, PRs already filed, docker container unavailable, tooling missing), say so explicitly in a ticket comment and exit nonzero instead of inventing scope.
+8. Leave the working tree clean (no untracked files left behind).")"
 status=$?
 # Transcript lands in its named file; the stdout this script already
 # prints to is the shared trigger.log, so mirror it for two files, one
