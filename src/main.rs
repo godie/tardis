@@ -229,16 +229,18 @@ fn run_settings_default() -> Result<()> {
 /// - `0` — file loaded and validated successfully. The
 ///   resolved values are printed so the operator can confirm
 ///   which provider / language pair the file pins.
-/// - `1` — any error (invalid JSON, validation failure, FS
-///   I/O other than "file not found"). The original
+/// - `1` — the path is missing, or the file failed to parse,
+///   failed validation, or hit another I/O error. The original
 ///   `SettingsStoreError` is preserved in the error output so
-///   the operator can tell parse errors from out-of-bounds
-///   threshold errors without re-running the command.
+///   the operator can tell a missing file from a parse error
+///   or an out-of-bounds threshold without re-running the
+///   command.
 ///
-/// Mirrors the validation the Tauri shell's
-/// `load_runtime_settings` command runs, so a config that
-/// passes here will also be accepted by the UI on next
-/// launch.
+/// A file that passes here is one the Tauri shell's
+/// `load_runtime_settings` command will accept on next launch.
+/// That command still returns the default config when its own
+/// settings file is absent. This command reports a missing path
+/// as an error.
 fn run_settings_validate() -> Result<()> {
     let path = std::env::args().nth(2).ok_or_else(|| {
         anyhow!(
@@ -247,7 +249,7 @@ fn run_settings_validate() -> Result<()> {
         )
     })?;
     let path_buf = std::path::PathBuf::from(&path);
-    match settings_store::load_from_path_or_default(&path_buf) {
+    match settings_store::load_from_path(&path_buf) {
         Ok(cfg) => {
             println!("valid: {path}");
             println!("transcription_provider: {}", cfg.transcription_provider);
