@@ -43,8 +43,6 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,8 +67,7 @@ use crate::private_fs;
 use crate::processor::build_processor;
 use crate::processor::processor::{Output, ProcessMode, Processor};
 use crate::synthesis::{AudioChunk, Speech, Synthesizer, build_synthesizer, chunk_duration_ms};
-use crate::transcription;
-use crate::transcription::LocalTranscriptionProvider;
+use crate::transcription::{self, LiveStop, LocalTranscriptionProvider};
 
 // ===== Pure helpers (unit-tested) ========================================
 
@@ -168,14 +165,7 @@ pub enum StopCause {
     /// The CLI timer ran out: flush the last turn.
     TimerExpired,
     /// The user pressed Stop (or the shell shut the session down): drop it.
-    /// One more transcription + model request after cancellation would make
-    /// shutdown take another full timeout for audio the user just stopped.
-    ///
-    /// The flag is polled between utterances and cannot cancel an HTTP
-    /// request already in flight. A Stop during transcription therefore
-    /// waits for that request to finish, bounded by the provider timeout
-    /// for that utterance's audio length; no new utterance starts
-    /// afterwards.
+    /// Do not start another request after cancelling the in-flight one.
     StopSignal,
 }
 
@@ -273,13 +263,6 @@ fn notes_wav_duration_ms(path: &Path) -> Result<u64> {
 /// A stop flag and a finite window are both real exits. The flag used
 /// to disable the window, so a CLI that passed both would run until
 /// Ctrl-C and ignore its own timer.
-fn capture_window_ended(elapsed: Duration, window: Option<Duration>, stop_requested: bool) -> bool {
-    if stop_requested {
-        return true;
-    }
-    window.is_some_and(|limit| elapsed >= limit)
-}
-
 /// How a session that is ending should treat the open utterance.
 ///
 /// Translate and respond drop it on an explicit stop so shutdown does
@@ -318,14 +301,13 @@ fn stop_cause_for(stop_requested: bool, transcript_only: bool) -> StopCause {
 /// * `seconds` — total capture window, in seconds. `Some(n)`
 ///   means "exit after `n` seconds if no stop signal arrives
 ///   sooner." `None` means "run until `should_stop` is set."
-///   A flag does not cancel the timer: the Tauri shell passes
+///   A flag does not cancel a finite window: the Tauri shell passes
 ///   `None` and a flag, the CLI passes `Some(10)` and a Ctrl-C
 ///   flag, and whichever comes first ends the session.
-/// * `should_stop` — optional shared stop flag. When `Some`,
-///   the loop checks this flag each tick and exits cleanly
-///   when it becomes `true`. When `None`, the loop exits via
-///   the elapsed-time check (which is itself gated by
-///   `seconds`).
+/// * `should_stop` — optional stop signal and Whisper worker executable.
+///   The flag stops capture and cancels an in-flight Whisper request
+///   by killing that worker. Without it, the loop exits via the
+///   elapsed-time check.
 /// * `on_event` — callback invoked for every [`AppEvent`] the
 ///   runner produces (`StatusChanged`, `Transcript`,
 ///   `Translation`, `Speech`, `Error`). Must be `Send + Sync + 'static`
@@ -342,7 +324,7 @@ pub fn run_live_local_transcription_with_config_and_events<F>(
     config: AppRuntimeConfig,
     output_dir: &Path,
     seconds: Option<u64>,
-    should_stop: Option<Arc<AtomicBool>>,
+    should_stop: Option<LiveStop<'_>>,
     on_event: F,
 ) -> Result<()>
 where
@@ -519,6 +501,7 @@ where
     // Duration of one drained/captured frame batch, for the gate's tail.
     let captured_ms = chunk_size as u64 * 1_000 / (sample_rate as u64 * channels as u64);
     let target_lang = config.target_language.clone();
+    let stop_requested = || should_stop.as_ref().is_some_and(LiveStop::requested);
 
     // Playback plumbing and the per-utterance stages are grouped so the loop
     // can flush an utterance both mid-session and at teardown without
@@ -535,6 +518,7 @@ where
     };
     let stages = UtteranceStages {
         provider: provider.as_ref(),
+        should_stop: should_stop.as_ref(),
         provider_name: &provider_name,
         processor: processor.as_deref(),
         process_mode: process_mode.as_ref(),
@@ -549,29 +533,27 @@ where
         target_language: &target_lang,
     };
 
-    loop {
-        // The timer and the stop flag are both exits. `None` for the
-        // window (the Tauri shell) means only the flag can end the
-        // session. A CLI window still ends on time when a Ctrl-C flag
-        // is also installed.
-        let stop_requested = should_stop
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed));
-        if capture_window_ended(start.elapsed(), total_duration, stop_requested) {
-            break;
-        }
-
-        thread::sleep(tick);
-
-        while let Some(samples) = mic.next_chunk(chunk_size) {
-            let avg_volume = calculate_average_volume(&samples);
+    let limit = SessionLimit {
+        started: start,
+        total_duration,
+        should_stop: should_stop.as_ref(),
+    };
+    // Checked before every pull, not only once the buffer runs dry.
+    // A source that always has another chunk never leaves `next_chunk`,
+    // so a check that sits outside that loop never runs again.
+    drain_chunks_until_session_ends(
+        || mic.next_chunk(chunk_size),
+        tick,
+        &limit,
+        |samples| {
+            let avg_volume = calculate_average_volume(samples);
             let is_speech = should_transcribe_chunk(avg_volume, threshold);
 
             // The frame that closes an utterance belongs to it, so buffer
             // before deciding. A non-speech frame outside an utterance is
             // never buffered: silence alone must not accumulate.
             if endpoint_state.is_open() || is_speech {
-                pending_samples.extend_from_slice(&samples);
+                pending_samples.extend_from_slice(samples);
             }
 
             match endpoint::advance(&mut endpoint_state, is_speech, &endpoint_config) {
@@ -596,12 +578,9 @@ where
                     // after cancellation would stall shutdown. Notes keeps
                     // it and falls through, so the WAV is written before
                     // the loop notices the flag and exits.
-                    let stop_requested = should_stop
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
-                    if stop_requested && !transcript_only {
+                    if stop_requested() && !transcript_only {
                         pending_samples.clear();
-                        break;
+                        return Ok(ChunkDrain::Stop);
                     }
                     utterance_index += 1;
                     let utterance = std::mem::take(&mut pending_samples);
@@ -613,19 +592,16 @@ where
                     }
                 }
             }
-        }
-    }
+            Ok(ChunkDrain::Continue)
+        },
+    )?;
 
     // Capture can stop mid-utterance. The timer flushes the last turn.
     // An explicit stop drops it for translate and respond, so shutdown
     // does not start another model request. Notes flushes instead: the
     // buffered audio is the note, and the WAV is left in the output
-    // directory. Ctrl-C reaches this path only because the CLI turns
-    // SIGINT into `should_stop`; a raw interrupt kills the process
-    // before any of it runs.
-    let stop_requested = should_stop
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+    // directory. Ctrl-C reaches this path because the CLI turns SIGINT
+    // into `LiveStop`; the whisper worker is killed by that same flag.
     stop_live_session(
         &stages,
         Some(&mut speaker),
@@ -633,7 +609,7 @@ where
         &endpoint_config,
         &mut pending_samples,
         &mut utterance_index,
-        stop_requested,
+        stop_requested(),
     )?;
 
     // Counters out of the speaker first: it borrows the mic (and the
@@ -760,6 +736,7 @@ impl Speaker<'_> {
 /// the sequence.
 struct UtteranceStages<'a, F> {
     provider: &'a dyn LocalTranscriptionProvider,
+    should_stop: Option<&'a LiveStop<'a>>,
     provider_name: &'a str,
     processor: Option<&'a dyn Processor>,
     process_mode: Option<&'a ProcessMode>,
@@ -847,8 +824,15 @@ where
         speaker: Option<&mut Speaker<'_>>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
-        match self.provider.transcribe(&wav_path_str) {
-            Ok(text) => {
+        let result = self.provider.transcribe(&wav_path_str, self.should_stop);
+        // Stop may race with a reply already in the pipe. Do not start
+        // downstream work or report a provider error for a discarded turn.
+        if self.should_stop.is_some_and(LiveStop::requested) {
+            return false;
+        }
+        match result {
+            Ok(None) => false,
+            Ok(Some(text)) => {
                 (self.on_event)(build_transcript_event(
                     utterance_index,
                     text.clone(),
@@ -964,14 +948,15 @@ where
 
 /// [`run_notes_file`] plus the CLI stop flag.
 ///
-/// `--file` blocks inside the provider. The flag is the same one the
-/// Ctrl-C handler sets. A stop before the provider call still ends in
-/// `[status] stopped`. A stop during the call is whatever the provider
-/// does with it; this function still emits `stopped` when the call returns.
+/// `--file` blocks inside the provider. `should_stop` is the same
+/// [`LiveStop`] the live runner passes, which is what
+/// `install_ctrl_c_stop` feeds. `local-whisper` kills its worker when
+/// that flag flips, so a stop during the HTTP call still ends in
+/// `[status] stopped` without waiting out the request timeout.
 pub fn run_notes_file_with_stop<F>(
     config: &AppRuntimeConfig,
     wav_path: &Path,
-    should_stop: Option<Arc<AtomicBool>>,
+    should_stop: Option<&LiveStop<'_>>,
     on_event: F,
 ) -> Result<()>
 where
@@ -981,11 +966,11 @@ where
     run_notes_file_with(config, wav_path, provider.as_ref(), should_stop, on_event)
 }
 
-fn run_notes_file_with<F>(
+pub fn run_notes_file_with<F>(
     config: &AppRuntimeConfig,
     wav_path: &Path,
     provider: &dyn crate::transcription::LocalTranscriptionProvider,
-    should_stop: Option<Arc<AtomicBool>>,
+    should_stop: Option<&LiveStop<'_>>,
     on_event: F,
 ) -> Result<()>
 where
@@ -1005,16 +990,14 @@ where
     println!("file:    {}", wav_path.display());
 
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
-    if should_stop
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    {
+    if should_stop.is_some_and(LiveStop::requested) {
         on_event(AppEvent::StatusChanged(AppStatus::Stopped));
         return Ok(());
     }
     let target_lang = config.target_language.clone();
     let stages = UtteranceStages {
         provider,
+        should_stop,
         provider_name: &config.transcription_provider,
         processor: None,
         process_mode: None,
@@ -1064,6 +1047,65 @@ fn discard_blocked_capture(
     }
 }
 
+/// When the capture loop should leave.
+///
+/// A raised stop flag ends the session. A finite window still ends it
+/// when the flag is present but not yet set, so a CLI smoke test that
+/// also installs Ctrl-C does not run forever. Tauri passes no window.
+struct SessionLimit<'a> {
+    started: Instant,
+    total_duration: Option<Duration>,
+    should_stop: Option<&'a LiveStop<'a>>,
+}
+
+impl SessionLimit<'_> {
+    fn reached(&self) -> bool {
+        if self.should_stop.is_some_and(LiveStop::requested) {
+            return true;
+        }
+        self.total_duration
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+    }
+}
+
+/// What one captured chunk told the drain to do next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkDrain {
+    /// Keep pulling chunks.
+    Continue,
+    /// Stop pulling. Stop was pressed before a model request, and the
+    /// outer check then ends the session.
+    Stop,
+}
+
+/// Pull chunks until the session limit or until `next_chunk` runs dry.
+///
+/// The limit has to be read before every pull. A source that never
+/// returns `None` stays inside the pull loop, and a check that runs only
+/// before that loop never gets another turn.
+fn drain_chunks_until_session_ends(
+    mut next_chunk: impl FnMut() -> Option<Vec<f32>>,
+    tick: Duration,
+    limit: &SessionLimit<'_>,
+    mut on_chunk: impl FnMut(&[f32]) -> Result<ChunkDrain>,
+) -> Result<()> {
+    loop {
+        if limit.reached() {
+            break;
+        }
+        thread::sleep(tick);
+        while !limit.reached() {
+            let Some(samples) = next_chunk() else {
+                break;
+            };
+            if on_chunk(&samples)? == ChunkDrain::Stop {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ===== Unit tests ========================================================
 
 #[cfg(test)]
@@ -1071,6 +1113,8 @@ mod tests {
     use super::*;
     use crate::processor::OutputKind;
     use crate::synthesis::MockSynthesizer;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // ---- format_live_utterance_filename --------------------------------
 
@@ -1403,8 +1447,6 @@ mod tests {
     // utterance function the loop calls, with mock-local, so a notes
     // session's "transcribe and stop" rule is pinned without a microphone.
 
-    use std::sync::atomic::AtomicUsize;
-
     use crate::audio::chunk_recorder::write_chunk_wav;
     use crate::processor::processor::Output;
     use crate::transcription::mock_local::MockLocalProvider;
@@ -1538,6 +1580,7 @@ mod tests {
         let events = std::sync::Mutex::new(Vec::new());
         let stages = UtteranceStages {
             provider: &provider,
+            should_stop: None,
             provider_name: "mock-local",
             processor: Some(&bomb),
             process_mode: Some(&mode),
@@ -1584,6 +1627,7 @@ mod tests {
         let events = std::sync::Mutex::new(Vec::new());
         let stages = UtteranceStages {
             provider: &provider,
+            should_stop: None,
             provider_name: "mock-local",
             processor: None,
             process_mode: None,
@@ -1631,6 +1675,7 @@ mod tests {
         let events = std::sync::Mutex::new(Vec::new());
         let stages = UtteranceStages {
             provider: &provider,
+            should_stop: None,
             provider_name: "mock-local",
             processor: Some(&processor),
             process_mode: Some(&mode),
@@ -1733,26 +1778,36 @@ mod tests {
 
     #[test]
     fn capture_window_honors_a_stop_flag_and_the_timer() {
-        let window = Duration::from_secs(10);
-        assert!(!capture_window_ended(
-            Duration::from_secs(1),
-            Some(window),
-            false
-        ));
-        assert!(capture_window_ended(
-            Duration::from_secs(10),
-            Some(window),
-            false
-        ));
-        // A Ctrl-C flag must not disable the window, and it must end
-        // the session before the window expires.
-        assert!(capture_window_ended(
-            Duration::from_secs(1),
-            Some(window),
-            true
-        ));
-        assert!(!capture_window_ended(Duration::from_secs(60), None, false));
-        assert!(capture_window_ended(Duration::from_secs(1), None, true));
+        let stop = AtomicBool::new(false);
+        let within = SessionLimit {
+            started: Instant::now(),
+            total_duration: Some(Duration::from_secs(10)),
+            should_stop: Some(&LiveStop {
+                signal: &stop,
+                worker_exe: std::path::Path::new("unused"),
+            }),
+        };
+        assert!(!within.reached());
+        let expired = SessionLimit {
+            started: Instant::now() - Duration::from_secs(10),
+            total_duration: Some(Duration::from_secs(10)),
+            should_stop: Some(&LiveStop {
+                signal: &stop,
+                worker_exe: std::path::Path::new("unused"),
+            }),
+        };
+        assert!(
+            expired.reached(),
+            "a window still ends when Ctrl-C is armed"
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(within.reached());
+        let open = SessionLimit {
+            started: Instant::now(),
+            total_duration: None,
+            should_stop: None,
+        };
+        assert!(!open.reached());
     }
 
     #[test]
@@ -1781,6 +1836,7 @@ mod tests {
         let events = std::sync::Mutex::new(Vec::new());
         let stages = UtteranceStages {
             provider: &provider,
+            should_stop: None,
             provider_name: "mock-local",
             processor: None,
             process_mode: None,
@@ -1876,12 +1932,16 @@ mod tests {
             "local-whisper"
         }
 
-        fn transcribe(&self, _file_path: &str) -> Result<String> {
+        fn transcribe(
+            &self,
+            _file_path: &str,
+            stop: Option<&LiveStop<'_>>,
+        ) -> Result<Option<String>> {
             self.started.store(true, Ordering::SeqCst);
-            while !self.stop.load(Ordering::SeqCst) {
+            while !stop.is_some_and(LiveStop::requested) && !self.stop.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(5));
             }
-            anyhow::bail!("interrupted by stop")
+            Ok(None)
         }
     }
 
@@ -1909,7 +1969,11 @@ mod tests {
             ..notes_config()
         };
         let events = std::sync::Mutex::new(Vec::new());
-        run_notes_file_with(&config, &wav, &provider, Some(Arc::clone(&stop)), |event| {
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: std::path::Path::new("unused"),
+        };
+        run_notes_file_with(&config, &wav, &provider, Some(&live_stop), |event| {
             events.lock().expect("events").push(event)
         })
         .expect("file run returns after stop");
@@ -1928,5 +1992,65 @@ mod tests {
             "[status] stopped"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source that always has another chunk must still end when the
+    /// window elapses. The pull loop used to check the limit only after
+    /// `next_chunk` returned `None`, so this case never returned.
+    ///
+    /// `release` is the test's own bound. `cargo test` waits for every
+    /// spawned thread, so a drain that ignores the limit has to be told
+    /// to return `None` or the process sits there after the assertion
+    /// has already failed.
+    #[test]
+    fn live_capture_stops_at_its_limit_when_the_source_never_drains() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let release = Arc::new(AtomicBool::new(false));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let release_worker = Arc::clone(&release);
+        let pulls_worker = Arc::clone(&pulls);
+
+        let worker = thread::spawn(move || {
+            let limit = SessionLimit {
+                started: Instant::now(),
+                total_duration: Some(Duration::from_millis(50)),
+                should_stop: None,
+            };
+            drain_chunks_until_session_ends(
+                || {
+                    if release_worker.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    pulls_worker.fetch_add(1, Ordering::Relaxed);
+                    Some(vec![0.0; 4])
+                },
+                Duration::from_millis(1),
+                &limit,
+                |_| Ok(ChunkDrain::Continue),
+            )
+        });
+
+        let bound = Duration::from_secs(1);
+        let wait_started = Instant::now();
+        while !worker.is_finished() && wait_started.elapsed() < bound {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !worker.is_finished() {
+            release.store(true, Ordering::Relaxed);
+        }
+        worker
+            .join()
+            .expect("drain thread panicked")
+            .expect("drain returned an error");
+        assert!(
+            !release.load(Ordering::Relaxed),
+            "capture was still pulling chunks after its limit; the test had to stop the source"
+        );
+        assert!(
+            pulls.load(Ordering::Relaxed) >= 2,
+            "the never-draining source should have been pulled more than once"
+        );
     }
 }
