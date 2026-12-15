@@ -19,7 +19,7 @@
 //!
 //! The module is **deliberately pure**: no FS, no CPAL, no HTTP.
 //! File-bound writers live in
-//! [`crate::app::session_store`]. Tests live in
+//! [`crate::session_store`]. Tests live in
 //! `#[cfg(test)] mod tests` at the bottom per the
 //! AGENTS.md testing contract.
 
@@ -35,7 +35,7 @@ use crate::app::session::TranscriptSession;
 /// existing consumers.
 ///
 /// Errors are surfaced as `anyhow::Error` for parity with the
-/// file-bound helpers in [`crate::app::session_store`].
+/// file-bound helpers in [`crate::session_store`].
 ///
 /// Pure — no FS access, no logging, no allocation beyond the
 /// returned `String`.
@@ -109,41 +109,30 @@ pub fn session_to_plain_text(session: &TranscriptSession) -> String {
     out
 }
 
-/// Build a default filename for a session export.
+/// Build an export filename with reversible encoding for the session ID.
 ///
-/// Behavior:
-/// - Prefix: `"session_"`.
-/// - Body: `session_id` after simple whitespace
-///   sanitisation (each ASCII space `' '` is replaced with
-///   `_` so the result survives a shell round-trip).
-/// - Suffix: `'.' + extension` if `extension` does not
-///   already start with a leading dot; otherwise
-///   `extension` verbatim. Empty `extension` is treated as a
-///   missing extension and produces no suffix.
-///
-/// Examples:
-///
-/// | input                                  | output                              |
-/// |----------------------------------------|-------------------------------------|
-/// | `("abc123", "json")`                   | `"session_abc123.json"`             |
-/// | `("abc123", ".json")`                  | `"session_abc123.json"`             |
-/// | `("session one", "txt")`               | `"session_session_one.txt"`         |
-/// | `("abc", "")`                          | `"session_abc"`                     |
-///
-/// Pure — no FS, no allocation beyond the returned `String`.
+/// Lowercase ASCII letters, digits, hyphens, and underscores stay readable.
+/// All other bytes are escaped, including uppercase letters, so distinct IDs
+/// stay distinct even on case-insensitive filesystems. Pass a trusted format
+/// extension such as `json` or `.txt`.
 pub fn default_session_filename(session_id: &str, extension: &str) -> String {
-    let sanitised: String = session_id
-        .chars()
-        .map(|c| if c == ' ' { '_' } else { c })
-        .collect();
-    let suffix = if extension.is_empty() {
-        String::new()
-    } else if extension.starts_with('.') {
-        extension.to_string()
-    } else {
-        format!(".{extension}")
-    };
-    format!("session_{sanitised}{suffix}")
+    use std::fmt::Write as _;
+
+    let mut name = String::from("session_");
+    for byte in session_id.bytes() {
+        if matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') {
+            name.push(char::from(byte));
+        } else {
+            write!(name, "%{byte:02x}").expect("writing to String cannot fail");
+        }
+    }
+    if !extension.is_empty() {
+        if !extension.starts_with('.') {
+            name.push('.');
+        }
+        name.push_str(extension);
+    }
+    name
 }
 
 // ===== Unit tests ========================================================
@@ -398,24 +387,38 @@ mod tests {
     }
 
     #[test]
-    fn default_filename_replaces_spaces_in_session_id() {
-        // Spec-mandated: spaces become underscores so the
-        // result survives a shell round-trip.
+    fn default_filename_encodes_spaces_in_session_id() {
         assert_eq!(
             default_session_filename("session one", "txt"),
-            "session_session_one.txt"
+            "session_session%20one.txt"
         );
     }
 
     #[test]
     fn default_filename_replaces_multiple_spaces() {
-        // Every single space is replaced — only the literal
-        // ASCII space is in scope; tabs / other whitespace are
-        // preserved (out of scope per spec).
         assert_eq!(
             default_session_filename("a b c", "txt"),
-            "session_a_b_c.txt"
+            "session_a%20b%20c.txt"
         );
+    }
+
+    #[test]
+    fn default_filename_replaces_path_separators() {
+        // A session id is not a path: a separator would let the export
+        // escape the directory the caller chose.
+        assert_eq!(
+            default_session_filename("../victim", "json"),
+            "session_%2e%2e%2fvictim.json"
+        );
+        assert_eq!(default_session_filename("a/b", "txt"), "session_a%2fb.txt");
+        assert_eq!(default_session_filename("a\\b", "txt"), "session_a%5cb.txt");
+        for id in ["../victim", "a/b", "a\\b", "/abs", "C:\\abs"] {
+            let name = default_session_filename(id, "json");
+            assert!(
+                !name.contains('/') && !name.contains('\\'),
+                "separator survived in {name:?} for id {id:?}"
+            );
+        }
     }
 
     #[test]
@@ -427,14 +430,14 @@ mod tests {
     }
 
     #[test]
-    fn default_filename_preserves_other_whitespace() {
-        // Only ASCII space is in-scope for sanitisation. A tab
-        // character is left untouched — out of scope.
-        // This is a lock-in test against a future expansion of
-        // the sanitisation surface.
+    fn default_filename_encodes_control_bytes_and_case() {
         assert_eq!(
             default_session_filename("a\tb", "json"),
-            "session_a\tb.json"
+            "session_a%09b.json"
+        );
+        assert_eq!(
+            default_session_filename("A%41", "json"),
+            "session_%41%2541.json"
         );
     }
 }

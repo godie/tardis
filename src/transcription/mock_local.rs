@@ -18,13 +18,13 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::transcription::LocalTranscriptionProvider;
+use crate::transcription::{LiveStop, LocalTranscriptionProvider};
 
 /// Deterministic stub provider.
 ///
 /// * `name()` returns the stable string `"mock-local"`.
-/// * `transcribe(file_path)` returns
-///   `"mock transcript for <basename>"`, where `<basename>` is
+/// * `transcribe(file_path, None)` returns
+///   `Some("mock transcript for <basename>")`, where `<basename>` is
 ///   [`std::path::Path::file_name`] of `file_path`. If the path has
 ///   no filename component (e.g. `""` or `"/"`) the literal input
 ///   string is used as the fallback so the output is still well
@@ -39,11 +39,10 @@ pub struct MockLocalProvider;
 
 impl MockLocalProvider {
     /// Build a stub provider. Unit struct, so all instances are
-    /// equivalent; this constructor exists for symmetry with
-    /// [`crate::transcription::local_whisper::LocalWhisperClient::new`]
-    /// (so `--provider` dispatch in
-    /// [`crate::transcription::ProviderKind::build`] can build both
-    /// through the same call shape).
+    /// equivalent; this constructor exists so `--provider` dispatch in
+    /// [`crate::transcription::ProviderKind::build`] can construct both
+    /// variants in one match, mirroring
+    /// [`crate::transcription::local_whisper::LocalWhisperClient::new`].
     pub fn new() -> Self {
         Self
     }
@@ -54,12 +53,15 @@ impl LocalTranscriptionProvider for MockLocalProvider {
         "mock-local"
     }
 
-    fn transcribe(&self, file_path: &str) -> Result<String> {
+    fn transcribe(&self, file_path: &str, stop: Option<&LiveStop<'_>>) -> Result<Option<String>> {
+        if stop.is_some_and(LiveStop::requested) {
+            return Ok(None);
+        }
         let basename = Path::new(file_path)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| file_path.to_string());
-        Ok(format!("mock transcript for {}", basename))
+        Ok(Some(format!("mock transcript for {}", basename)))
     }
 }
 
@@ -78,15 +80,37 @@ mod tests {
     #[test]
     fn transcribe_echoes_basename_for_relative_path() {
         let p = MockLocalProvider::new();
-        let out = p.transcribe("output/chunks/chunk_001.wav").unwrap();
-        assert_eq!(out, "mock transcript for chunk_001.wav");
+        let out = p.transcribe("output/chunks/chunk_001.wav", None).unwrap();
+        assert_eq!(out.as_deref(), Some("mock transcript for chunk_001.wav"));
     }
 
     #[test]
     fn transcribe_echoes_basename_for_absolute_path() {
         let p = MockLocalProvider::new();
-        let out = p.transcribe("/var/tardis/chunks/chunk_007.wav").unwrap();
-        assert_eq!(out, "mock transcript for chunk_007.wav");
+        let out = p
+            .transcribe("/var/tardis/chunks/chunk_007.wav", None)
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("mock transcript for chunk_007.wav"));
+    }
+
+    #[test]
+    fn transcribe_returns_none_when_stop_is_already_set() {
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::transcription::LiveStop;
+
+        let stop = AtomicBool::new(true);
+        let out = MockLocalProvider::new()
+            .transcribe(
+                "a.wav",
+                Some(&LiveStop {
+                    signal: &stop,
+                    worker_exe: Path::new("unused"),
+                }),
+            )
+            .unwrap();
+        assert_eq!(out, None);
     }
 
     #[test]
@@ -95,8 +119,8 @@ mod tests {
         // is treated as a directory separator, not as part of the
         // last component).
         let p = MockLocalProvider::new();
-        let out = p.transcribe("output/chunks/").unwrap();
-        assert_eq!(out, "mock transcript for chunks");
+        let out = p.transcribe("output/chunks/", None).unwrap();
+        assert_eq!(out.as_deref(), Some("mock transcript for chunks"));
     }
 
     #[test]
@@ -110,8 +134,8 @@ mod tests {
         let provider: Box<dyn LocalTranscriptionProvider> = Box::new(MockLocalProvider::new());
         assert_eq!(provider.name(), "mock-local");
         assert_eq!(
-            provider.transcribe("a/b/c.wav").unwrap(),
-            "mock transcript for c.wav"
+            provider.transcribe("a/b/c.wav", None).unwrap().as_deref(),
+            Some("mock transcript for c.wav")
         );
     }
 }

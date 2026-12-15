@@ -7,7 +7,7 @@ TARDIS is a Rust-first foundation for a future desktop app that listens to audio
 
 - CLI modes exist for device inspection, microphone capture, WAV recording, chunking, chunk saving, mock transcription, mock translation, and file-based local transcription.
 - Live audio capture is implemented with `cpal 0.18`.
-- The process stage runs two modes on the same `Processor`: `translate` (mock + real LLM providers) and `respond`, which answers as the host under two-layer commitment safety (classifier + reply guard, `--dry-run` CLI path, mode select in the shell).
+- The process stage runs two modes on the same `Processor`: `translate` (mock + real LLM providers) and `respond`, which answers as the host under two-layer commitment safety (classifier + reply guard, `--dry-run` CLI path, mode select in the shell). Respond replies fail closed: they stay on screen until a host-approval step exists, so v1 never speaks one.
 - A real local transcription provider exists for WAV files sent to a self-hosted `faster-whisper` HTTP server.
 - A second local provider, `mock-local`, exists for deterministic offline development.
 - Translation runs on the `mock` processor (deterministic) and on `llm` (OpenAI-compatible endpoint); the shell offers both in the Processor dropdown.
@@ -108,12 +108,13 @@ Both commands open the **TARDIS v1** window. Pick a provider, click **Start List
 | `cargo run -- mock-transcribe-file output/chunks/chunk_001.wav` | Run the mock transcriber over a saved WAV chunk. | Yes |
 | `cargo run -- mock-translate` | Capture, mock-transcribe, then mock-translate each chunk. | Yes |
 | `cargo run -- local-transcribe-file [--provider <name>] <path>` | Send a WAV file to a local transcription provider and print plaintext output. | Yes |
-| `cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic\|system] [--input-device <id>] [--device <substring>] [--mode translate\|respond [--host <name>] [--dry-run]]` | Utterance-by-utterance live transcription from the default microphone or, with `--source system`, from a loopback input such as BlackHole (see [docs/system-audio.md](docs/system-audio.md)). `--input-device` pins a specific capture device id; with `--source system` it must be a loopback. Silence endpointing decides where a turn ends. Emits typed `AppEvent`s (`StatusChanged`, `Transcript`, `Output`, `Speech`, `Error`) to the console via `format_app_event_for_console`, the same event stream the Tauri shell consumes. Defaults are `mock-local`, `mock`, `mock`, `mic` and `translate`, so it runs with no Docker, no TTS server and no sound device. `--synthesizer piper` speaks replies through the local Piper server; pair it with `--device` to pick a non-default output device, which must be distinct from the system-audio capture device. `--mode respond` runs the host-answering mode under the two-layer commitment safety: only the named host's questions get answers, commitment-shaped requests surface as suggestions, and `--dry-run` decides without ever making a sound. Silence only closes an utterance; short bursts are discarded and never reach the provider. This is **not** true streaming. | Yes (or Ctrl+C) |
+| `cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic\|system] [--input-device <id>] [--device <substring>] [--mode translate\|respond [--host <name>] [--dry-run]]` | Utterance-by-utterance live transcription from the default microphone or, with `--source system`, from a loopback input such as BlackHole (see [docs/system-audio.md](docs/system-audio.md)). `--input-device` pins a specific capture device id; with `--source system` it must be a loopback. Silence endpointing decides where a turn ends. Emits typed `AppEvent`s (`StatusChanged`, `Transcript`, `Output`, `Speech`, `Error`) to the console via `format_app_event_for_console`, the same event stream the Tauri shell consumes. Defaults are `mock-local`, `mock`, `mock`, `mic` and `translate`, so it runs with no Docker, no TTS server and no sound device. `--synthesizer piper` speaks replies through the local Piper server; pair it with `--device` to pick a non-default output device, which must be distinct from the system-audio capture device. `--mode respond` runs the host-answering mode under the two-layer commitment safety: only the named host's questions get answers, commitment-shaped requests surface as suggestions, and replies fail closed on screen because v1 has no host-approval step (`--dry-run` changes nothing there, it only silences the player). Silence only closes an utterance; short bursts are discarded and never reach the provider. This is **not** true streaming. | Yes (or Ctrl+C) |
 | `cargo run -- say-text "<text>"` | One TTS round-trip with no microphone, session or LLM: the same `LocalHttpSynthesizer` + `CpalPlayer` the live loop uses, one request, the sentence out of the speakers. Needs the Piper container up (`docker compose -f docker/piper/docker-compose.yml up -d`) and an output device. | Yes |
 | `cargo run -- llm-translate-text "<text>"` | One LLM round-trip with no microphone, TTS or capture: the same translate prompt the live loop uses, one request, the rendered line on stdout. Use it to check `TARDIS_LLM_API_KEY`, base URL and model before wiring live capture. | Yes |
 | `cargo run -- app-mock-flow` | Sync smoke test of the `app` orchestration layer: `start_listening_mock` &rarr; `run_mock_text_flow("mock transcript: speech detected")` &rarr; `run_mock_text_flow("")` (silent-skip demo) &rarr; `stop_listening`. Prints every emitted event and the final state. No microphone, no Docker, no fs. | Yes |
+| `cargo run -- session-export-demo` | Run a mock session, fold every event into a `TranscriptSession`, and export it once at close as `session_demo.json` + `session_demo.txt` under the per-user data directory (`$XDG_DATA_HOME/tardis/sessions` or `~/.local/share/tardis/sessions` on Linux, `~/Library/Application Support/tardis/sessions` on macOS, `%APPDATA%\tardis\sessions` on Windows; owner-only on Unix). Prints both paths and reads the JSON back to confirm it deserializes. Never writes into the repo working directory. No microphone, no Docker. | Yes |
 | `cargo run -- settings-default` | Print the default `AppRuntimeConfig` as pretty JSON. Mirrors the file the Tauri shell writes on first save, so it can be piped into a fresh `runtime.json`. No FS writes, no microphone, no Docker. | Yes |
-| `cargo run -- settings-validate <path>` | Load + validate a settings JSON file at `<path>`. Prints the resolved values and exits `0` on success or `1` with the underlying `SettingsStoreError` on parse / validation / I/O failure. Mirrors the `load_runtime_settings` Tauri command. | Yes |
+| `cargo run -- settings-validate <path>` | Load + validate a settings JSON file at `<path>`. Prints the resolved values and exits `0` on success. A missing file, bad JSON, a validation failure, or another I/O error exits `1` and prints the `SettingsStoreError`. `load_runtime_settings` still returns the default config when the app's settings file is absent. | Yes |
 
 ## Local Transcription Providers
 
@@ -188,7 +189,7 @@ The process stage runs one of two modes (`mode` in `runtime.json`, or
 | Mode | What it does | Safety |
 | --- | --- | --- |
 | `translate` (default) | Renders every speech segment in the target language. | n/a — it never decides, it restates. |
-| `respond` | Answers as the host. Only the named host's questions get an answer; everything else stays silent. | Two independent lexical layers: the classifier (`processor::decision`) and the reply guard (`processor::guard`). A commitment-shaped request (dates, money, "can you … by …") is surfaced as a suggestion and never spoken; a generated reply carrying a date, an acceptance word or an amount is blocked, shown in the UI, and not synthesized. `allow_commitments` is refused by validation in v1: a product promise, not a TODO. |
+| `respond` | Answers as the host. Only the named host's questions get an answer; everything else stays silent. Answers stay on screen: v1 has no host-approval step, so none is synthesized. | Two independent lexical layers: the classifier (`processor::decision`) and the reply guard (`processor::guard`). A commitment-shaped request (dates, money, "can you … by …") is surfaced as a suggestion; a generated reply carrying a date, an acceptance word or an amount is blocked with that reason. Everything else is blocked as `approval-required`, because no surface can approve a reply yet. Every block still appears in the UI. `allow_commitments` is refused by validation in v1: a product promise, not a TODO. |
 
 ```bash
 cargo run -- live-local-transcribe --mode respond --host "Ana" --dry-run
@@ -196,8 +197,9 @@ cargo run -- live-local-transcribe --mode respond --host "Ana" --dry-run
 
 A blocked output still appears in the UI (and `[blocked=<reason>]` on the
 console): silent in the room, visible on screen. Both layers are lexical,
-so an unusual phrasing can slip through — hence suggestions for anything
-that even looks like a commitment.
+so an unusual phrasing can slip through; the fail-closed `approval-required`
+default is what keeps a leak like `Sí, hagámoslo.` off the speakers until
+the host can approve it.
 
 ## Synthesis Providers (TTS)
 
@@ -280,9 +282,8 @@ Five mock-only controls preserved for dev reference (no microphone, no Docker, n
 What it does not do yet:
 
 - System-audio capture is **macOS-only** in this release: `--source system` captures a BlackHole loopback input, while Linux and Windows return a not-supported error. Setup, the distinct playback device rule, and the future Linux/Windows backends are in [docs/system-audio.md](docs/system-audio.md).
-- Run a real translation backend
 - Streaming/partial transcripts
-- History **import/export beyond the app-data `history.jsonl`**: no CSV, no re-loading a past session into the window, no configurable path
+- History **import and in-app export**: the Tauri shell writes `history.jsonl` but has no Export buttons, CSV, session reloading, or configurable path. `cargo run -- session-export-demo` writes mock session JSON and text under the per-user data directory.
 - Recording / permission UX before any release candidate
 
 More detail lives in [docs/tauri-ui-shell.md](docs/tauri-ui-shell.md).
@@ -346,7 +347,7 @@ CI does **not** run hardware/audio/manual commands (`live-local-transcribe`, `mi
 
 - [x] **Per-OS bundle config is wired.** `src-tauri/Cargo.toml` + `src-tauri/tauri.conf.json` configure Tauri 2. `bundle.active` is `false`, so `cargo tauri build` needs an explicit `--bundles <list>`: the release workflow passes `deb,appimage` / `dmg` / `msi,nsis` per runner. Without the flag the build exits 0 and produces no installers.
 - [x] **Linux `apt-get` block** + macOS / Windows / non-Debian Linux note live in [Tauri UI Shell Setup](#tauri-ui-shell-setup); the same block CI installs is what a developer needs locally.
-- [ ] **Pick the next tag.** Once the session-export feature lands and a real translation backend is wired in, the natural next milestone is `tardis-v0.2.0` (a bigger bundle than `tardis-v0.1.0`, which marks the Node-24 / linux-libasound2 / Tauri-shell-setup / UI-tests-CI-gate milestone).
+- [ ] **Pick the next tag.** Once the session-export feature lands and the translation quality work (model choice and prompt tuning) is done, the natural next milestone is `tardis-v0.2.0` (a bigger bundle than `tardis-v0.1.0`, which marks the Node-24 / linux-libasound2 / Tauri-shell-setup / UI-tests-CI-gate milestone).
 - [ ] **Bump version strings.** `Cargo.toml` (`tardis` CLI), `src-tauri/Cargo.toml` (`tardis-ui-shell`), and `src-tauri/tauri.conf.json` (`identifier`, `version`, `productName`) must all agree for consistent metadata (CLI binary version, Tauri bundle installer version, AppImage / `/usr/bin/tardis-ui-shell` version). Mismatches do not fail the build but produce inconsistent version strings across artefacts.
 - [ ] **Run `cargo build --release` for the CLI binary** (no UI shell, useful for headless / CI smoke users who do not need the desktop app).
 - [ ] **Run `cargo tauri build` for the desktop shell** to produce native bundles:

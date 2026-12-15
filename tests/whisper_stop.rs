@@ -46,7 +46,8 @@ fn listen() -> (TcpListener, LocalWhisperClient) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let client = LocalWhisperClient::new(format!("http://{address}"), "base", Some("en".into()));
+    let client = LocalWhisperClient::new(format!("http://{address}"), "base", Some("en".into()))
+        .expect("build Whisper client");
     (listener, client)
 }
 
