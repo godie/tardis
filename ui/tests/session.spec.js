@@ -869,7 +869,7 @@ test("a worker failure during the start flight accepts an immediate restart", as
 // Load finishes by rebuilding the processor list. The option labels in the
 // HTML are the offline hints ("mock (offline)"); the backend list replaces
 // them with the bare names. Waiting for that label means the settings
-// populator has applied persisted values and attached the save listener.
+// populator has applied persisted values.
 async function waitForSettingsReady(page) {
   await page.waitForFunction(() => {
     const select = document.querySelector("#processor-select");
