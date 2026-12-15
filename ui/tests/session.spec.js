@@ -893,3 +893,33 @@ test("a persisted local-whisper provider is what the selector and Start send", a
   expect(start.args.config.transcription_provider).toBe("local-whisper");
 });
 
+// Start builds `mode` in `buildAppMode`. Save has to send that same object:
+// a missing `mode` deserializes as translate, and the host names live inside
+// it, so the next launch drops both.
+test("a respond-mode choice survives the settings save", async ({ page }) => {
+  await openShell(page);
+  await waitForSettingsReady(page);
+
+  await page.locator("#mode-select").selectOption("respond");
+  await page.locator("#host-names").fill("Ana, Diego");
+  await page.locator("#host-names").blur();
+  await page.locator("#target-language").selectOption("it");
+  await page.waitForFunction(() =>
+    window.__tauriTest.calls.some((call) => call.command === "save_runtime_settings"),
+  );
+
+  const saves = await page.evaluate(() =>
+    window.__tauriTest.calls.filter((call) => call.command === "save_runtime_settings"),
+  );
+  const last = saves[saves.length - 1];
+  expect(last.args.config.mode).toEqual({
+    kind: "respond",
+    policy: {
+      host_names: ["Ana", "Diego"],
+      answer_questions_only: true,
+      require_name: true,
+      allow_commitments: false,
+    },
+  });
+});
+
