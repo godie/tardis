@@ -893,3 +893,41 @@ test("a persisted local-whisper provider is what the selector and Start send", a
   expect(start.args.config.transcription_provider).toBe("local-whisper");
 });
 
+test("a transcript row renders from an old payload and from one with source and speaker", async ({
+  page,
+}) => {
+  await openShell(page);
+  await page.locator("#start-button").click();
+
+  await page.evaluate(() => {
+    window.emitAppEvent({ kind: "status", status: "listening", phase: "listening" });
+    // Payload from before attribution. No `source`, no `speaker`.
+    window.emitAppEvent({
+      kind: "transcript",
+      chunk_index: 3,
+      provider: "mock-local",
+      text: "hello from before",
+      is_final: true,
+      duration_ms: 4320,
+    });
+    // The two keys PR #130 appends. The panel does not read them.
+    window.emitAppEvent({
+      kind: "transcript",
+      chunk_index: 4,
+      provider: "mock-local",
+      text: "hello from after",
+      is_final: true,
+      duration_ms: 1000,
+      source: "system",
+      speaker: "Remote",
+    });
+  });
+
+  const rows = page.locator("#transcript-content .history-item");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0).locator(".history-text")).toHaveText("hello from before");
+  await expect(rows.nth(0).locator(".history-meta")).toHaveText("4.3 s \u00b7 mock-local");
+  await expect(rows.nth(1).locator(".history-text")).toHaveText("hello from after");
+  await expect(rows.nth(1).locator(".history-meta")).toHaveText("1.0 s \u00b7 mock-local");
+});
+
