@@ -383,6 +383,9 @@ fn run_mock_voice_flow() -> Result<()> {
         true,
         // Synthetic text: this flow never captured audio.
         0,
+        // No capture device. The host microphone is the attribution a
+        // text-only flow has always had.
+        AudioSource::Mic,
     ));
 
     // 2. Process (translate mode; `build_processor` dispatch).
@@ -489,6 +492,7 @@ fn run_session_export_demo() -> Result<()> {
         true,
         // Synthetic text: this flow never captured audio.
         0,
+        AudioSource::Mic,
     ));
     events.push(build_output_event(2, &output));
     events.extend(service.stop_listening());
