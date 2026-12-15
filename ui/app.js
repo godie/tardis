@@ -283,11 +283,16 @@ async function resyncSessionPhase() {
 const languageHint = document.querySelector("#language-hint");
 
 function updateLanguageHint() {
-  const source = document.querySelector("#source-language").value;
-  const target = document.querySelector("#target-language").value;
-  if (languageHint) {
-    languageHint.textContent = `During live transcription, the process stage renders output in ${target} from ${source}. The mock processor produces deterministic placeholder output.`;
+  const source = sourceLanguage.value;
+  const target = targetLanguage.value;
+  if (!languageHint) return;
+  // Notes stops after the transcript, so the hint must not promise a
+  // rendered reply in another language.
+  if (modeSelect && modeSelect.value === "notes") {
+    languageHint.textContent = `Notes transcribes speech in ${source} and stops there. Nothing is translated or spoken.`;
+    return;
   }
+  languageHint.textContent = `During live transcription, the process stage renders output in ${target} from ${source}. The mock processor produces deterministic placeholder output.`;
 }
 
 targetLanguage.addEventListener("change", updateLanguageHint);
@@ -295,17 +300,33 @@ if (sourceLanguage) {
   sourceLanguage.addEventListener("change", updateLanguageHint);
 }
 
-// The host names input only matters in respond mode; in translate mode
-// it is disabled so Start cannot silently pair host names with a mode
-// that ignores them.
-function syncHostNamesField() {
+// Notes drops the controls the runner does not read. Translate and respond
+// build a processor and a synthesizer; notes stops after the transcript
+// (`process_mode_for` returns None), so target language, host names, the
+// processor, and the rendered-output sheet leave the desk. Disabled is the
+// session lock, and reusing it here would make notes look like a session
+// that is already running. Host names stay on screen in translate, but
+// disabled: that mode ignores them, and the field is how respond gets them
+// back.
+//
+// The shell has no synthesizer or output-device control. Those fields live
+// on the config with serde defaults, and notes never builds either stage.
+function syncModeChrome(options = {}) {
+  const mode = modeSelect ? modeSelect.value : "translate";
+  document.body.dataset.mode = mode;
   if (hostNamesInput) {
-    hostNamesInput.disabled = modeSelect.value !== "respond";
+    // A live session locks every field. Outside one, host names belong to
+    // respond only, including after Stop re-enables the rest of the panel.
+    hostNamesInput.disabled = sessionPhase !== "idle" || mode !== "respond";
   }
+  // The static hint stays until a mode change or a loaded config. The
+  // first paint has nothing new to say in translate.
+  if (options.hint !== false) updateLanguageHint();
 }
+
 if (modeSelect) {
-  modeSelect.addEventListener("change", syncHostNamesField);
-  syncHostNamesField();
+  modeSelect.addEventListener("change", () => syncModeChrome());
+  syncModeChrome({ hint: false });
 }
 
 // Read a numeric field the way the backend will see it. A cleared box, a
@@ -443,6 +464,9 @@ async function startLiveTranscription() {
 // split on commas; blanks drop out, the rest go through as typed (the
 // backend normalizes and validates them).
 function buildAppMode() {
+  if (modeSelect.value === "notes") {
+    return { kind: "notes" };
+  }
   if (modeSelect.value !== "respond") {
     return { kind: "translate" };
   }
@@ -472,6 +496,10 @@ function enableSessionSettings() {
   for (const el of SESSION_SETTINGS_INPUTS) {
     if (el) el.disabled = false;
   }
+  // Re-apply the mode rules the loop just cleared. Host names must stay
+  // off in translate and notes, or Stop would leave a respond-only field
+  // editable.
+  syncModeChrome();
 }
 
 // One Stop at a time. The phase does not move until the backend accepts
@@ -666,6 +694,8 @@ async function loadFromBackendSettings() {
           ? defaults.mode.policy.host_names.join(", ")
           : "";
         hostNamesInput.value = names;
+      } else if (defaults.mode.kind === "notes") {
+        modeSelect.value = "notes";
       } else {
         modeSelect.value = "translate";
       }
@@ -697,6 +727,9 @@ async function loadFromBackendSettings() {
     if (defaults.audio_source === "system" || defaults.audio_source === "mic") {
       currentAudioSource = defaults.audio_source;
     }
+    // Before the next await, so a persisted notes config does not paint
+    // the translate controls while the provider lists are loading.
+    syncModeChrome();
   }
 
   try {
@@ -823,6 +856,7 @@ async function saveCurrentSettings() {
   const config = {
     transcription_provider: providerSelect.value,
     processor_provider: processorSelect.value,
+    mode: buildAppMode(),
     source_language: sourceLanguage.value,
     target_language: targetLanguage.value,
     chunk_duration_ms: chunk.value,
@@ -860,7 +894,7 @@ targetLanguage.addEventListener("change", () => {
     return;
   }
 
-  if (translationEmpty) {
+  if (translationEmpty && modeSelect.value !== "notes") {
     translationEmpty.textContent = `[mock ${targetLanguage.value}] ${transcriptCopy}`;
   }
 });
