@@ -75,21 +75,8 @@ pub fn is_commitment_request(text: &str) -> bool {
     let lowered = text.trim().replace('¿', "").to_lowercase();
     let trimmed = lowered.trim();
 
-    // Dates and booking windows.
-    const DATE_WORDS: [&str; 11] = [
-        "mañana",
-        "manana",
-        "tomorrow",
-        "next week",
-        "la semana que viene",
-        "el lunes",
-        "el martes",
-        "el miércoles",
-        "el jueves",
-        "el viernes",
-        "el domingo",
-    ];
-    if DATE_WORDS.iter().any(|word| trimmed.contains(word)) {
+    // Dates and booking windows. The phrase list is shared with layer b.
+    if crate::processor::date_words::contains_date_word(trimmed) {
         return true;
     }
 
@@ -217,6 +204,11 @@ mod tests {
         let policy = responding_policy();
         let cases = [
             "Ana, can you confirm the price by Friday?",
+            // Weekday only: no "can you … by …" and no amount, so the
+            // shared date list is what makes these suggestions.
+            "Ana, can we meet on Friday?",
+            "Ana, ¿nos vemos el sábado?",
+            "Ana, ¿te parece el sabado?",
             "Ana, mañana te lo pago",
             "ana, ¿cuánto cuesta el pasaje?",
             "Ana, next week hay que juntar 500 €",
