@@ -389,6 +389,27 @@ test("app-event payloads stay out of the webview console", async ({ page }) => {
   expect(leaked).toEqual([]);
 });
 
+// Transcript text stays in the panel. The webview console must not receive
+// it. This is the `secret meeting phrase` case from the known-bug suite
+// (issue #85), now expected to pass.
+test("live transcript text is not written to the console", async ({ page }) => {
+  const lines = [];
+  page.on("console", (msg) => lines.push(msg.text()));
+  await openShell(page);
+  await page.locator("#start-button").click();
+  await page.evaluate(() => {
+    window.emitAppEvent({
+      kind: "transcript",
+      text: "secret meeting phrase",
+      provider: "mock-local",
+      duration_ms: 1200,
+      is_final: true,
+    });
+  });
+  await expect(page.locator("#transcript-content")).toContainText("secret meeting phrase");
+  expect(lines.join("\n")).not.toContain("secret meeting phrase");
+});
+
 test("a double click and Enter during a transcription start one run", async ({ page }) => {
   await openShell(page);
   await page.evaluate(() => {
