@@ -711,6 +711,10 @@ async function loadFromBackendSettings() {
         opt.textContent = name;
         providerSelect.appendChild(opt);
       }
+      // Replacing the options clears the value assigned above. Write the
+      // saved provider back, the same way the processor list does below,
+      // or a persisted `local-whisper` comes back as the first option.
+      providerSelect.value = defaults?.transcription_provider ?? providerSelect.value;
       log("loaded supported providers:", providers);
     }
   } catch (error) {

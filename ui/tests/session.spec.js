@@ -866,3 +866,30 @@ test("a worker failure during the start flight accepts an immediate restart", as
   await expect(page.locator("#start-button")).toBeDisabled();
 });
 
+// Load finishes by rebuilding the processor list. The option labels in the
+// HTML are the offline hints ("mock (offline)"); the backend list replaces
+// them with the bare names. Waiting for that label means the settings
+// populator has applied persisted values.
+async function waitForSettingsReady(page) {
+  await page.waitForFunction(() => {
+    const select = document.querySelector("#processor-select");
+    return select && [...select.options].some((option) => option.textContent === "mock");
+  });
+}
+
+test("a persisted local-whisper provider is what the selector and Start send", async ({
+  page,
+}) => {
+  await installFakeBridge(page, {
+    ...DEFAULT_CONFIG,
+    transcription_provider: "local-whisper",
+  });
+  await page.goto("/");
+  await waitForSettingsReady(page);
+
+  await expect(page.locator("#provider-select")).toHaveValue("local-whisper");
+  await page.locator("#start-button").click();
+  const start = await findCall(page, "start_live_transcription");
+  expect(start.args.config.transcription_provider).toBe("local-whisper");
+});
+
