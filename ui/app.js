@@ -49,9 +49,9 @@ const SESSION_SETTINGS_INPUTS = [
 const DEV = true; // Set to false before release to suppress console logs
 
 // Rows kept per history panel. The whole session is still on disk in
-// output/history.jsonl; the panels only need the recent tail, and an
-// unbounded list keeps every utterance in the webview's DOM for the rest of
-// the session.
+// history.jsonl under the OS per-user app-data directory; the panels only
+// need the recent tail, and an unbounded list keeps every utterance in the
+// webview's DOM for the rest of the session.
 const MAX_HISTORY_ROWS = 200;
 
 // The persisted capture source. The panel has no source control yet (the
@@ -711,6 +711,10 @@ async function loadFromBackendSettings() {
         opt.textContent = name;
         providerSelect.appendChild(opt);
       }
+      // Replacing the options clears the value assigned above. Write the
+      // saved provider back, the same way the processor list does below,
+      // or a persisted `local-whisper` comes back as the first option.
+      providerSelect.value = defaults?.transcription_provider ?? providerSelect.value;
       log("loaded supported providers:", providers);
     }
   } catch (error) {
@@ -819,6 +823,9 @@ async function saveCurrentSettings() {
   const config = {
     transcription_provider: providerSelect.value,
     processor_provider: processorSelect.value,
+    // Same object Start sends. Omitting it makes serde default the file
+    // to translate, and the host names live inside this object.
+    mode: buildAppMode(),
     source_language: sourceLanguage.value,
     target_language: targetLanguage.value,
     chunk_duration_ms: chunk.value,
