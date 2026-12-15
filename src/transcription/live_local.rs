@@ -650,10 +650,7 @@ where
         speaker: &mut Speaker<'_>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
-        let result = match self.should_stop {
-            Some(stop) => self.provider.transcribe_live(&wav_path_str, stop),
-            None => self.provider.transcribe(&wav_path_str).map(Some),
-        };
+        let result = self.provider.transcribe(&wav_path_str, self.should_stop);
         // Stop may race with a reply already in the pipe. Do not start
         // downstream work or report a provider error for a discarded turn.
         if self.should_stop.is_some_and(LiveStop::requested) {

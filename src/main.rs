@@ -742,12 +742,13 @@ fn run_local_transcribe_file() -> Result<()> {
     println!("provider: {}", provider.name());
     println!("transcribing...\n");
 
-    match provider.transcribe(&path) {
-        Ok(text) => {
+    match provider.transcribe(&path, None) {
+        Ok(Some(text)) => {
             println!("transcript:");
             println!("{}", text);
             Ok(())
         }
+        Ok(None) => Err(anyhow!("transcription cancelled without a stop signal")),
         Err(e) => Err(e),
     }
 }

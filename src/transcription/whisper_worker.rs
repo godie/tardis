@@ -88,7 +88,11 @@ pub(super) fn transcribe(
     }
     thread::scope(|scope| {
         let mut child = WhisperChild(command.spawn().context("starting Whisper worker")?);
-        let stdout = child.0.stdout.take().context("opening Whisper worker pipe")?;
+        let stdout = child
+            .0
+            .stdout
+            .take()
+            .context("opening Whisper worker pipe")?;
         // Drain even when the reply will not fit in an OS pipe buffer. On
         // Stop, the child guard drops before the scope joins this reader.
         let reader = thread::Builder::new()
@@ -109,7 +113,8 @@ pub(super) fn transcribe(
         if !status.success() {
             return Err(anyhow!("Whisper worker exited with {status}"));
         }
-        let reply: Reply = serde_json::from_slice(&bytes).context("reading Whisper worker reply")?;
+        let reply: Reply =
+            serde_json::from_slice(&bytes).context("reading Whisper worker reply")?;
         reply.map(Some).map_err(anyhow::Error::msg)
     })
 }
