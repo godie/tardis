@@ -245,8 +245,8 @@ chmod +x "${SHIM_DIR}/gh"
 
 run_out=$( (cd "${T3D_ROOT}" && env -u TARDIS_REPO_FULL PATH="${SHIM_DIR}:$PATH" bash scripts/agent-backlog-pickup.sh) 2>&1 )
 if grep -q "board sync: repository unknown" <<<"${run_out}" \
-  && ! grep -q "issue view 7\|issue edit 7" "${SHIM_LOG}"; then
-  ok "an unknown repository skips the board sync instead of labeling #7"
+  && ! grep -q "issue view 7\|issue edit 7\|api graphql" "${SHIM_LOG}"; then
+  ok "an unknown repository skips the board sync (no board query, no labeling of #7)"
 else
   bad "board sync ran without a repository name: ${run_out}"
 fi

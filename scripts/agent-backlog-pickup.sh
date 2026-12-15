@@ -38,16 +38,16 @@ for arg in "$@"; do
   fi
 done
 
-# The fully-qualified repo the guard scripts act on: gh autodetects it
-# from the checkout, and the board sync compares items against it.
-# Overridable for tests (a fake TARDIS_REPO_FULL with a PATH shim).
-TARDIS_REPO_FULL="${TARDIS_REPO_FULL:-$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)}"
-
 # On the instabox box the managed environment (org Secrets like
 # GH_TOKEN) loads in login shells only, via /etc/profile.d; a launcher
 # is usually non-login, so load it here when present. On the Mac the
 # file never exists and nothing changes.
 [ -r /run/instabox/secrets/env ] && . /run/instabox/secrets/env
+
+# The fully-qualified repo the guard scripts act on: gh autodetects it
+# from the checkout, and the board sync compares items against it.
+# Overridable for tests (a fake TARDIS_REPO_FULL with a PATH shim).
+TARDIS_REPO_FULL="${TARDIS_REPO_FULL:-$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)}"
 
 mkdir -p "${RUN_DIR}"
 
