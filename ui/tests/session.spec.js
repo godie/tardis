@@ -877,6 +877,22 @@ async function waitForSettingsReady(page) {
   });
 }
 
+test("a persisted local-whisper provider is what the selector and Start send", async ({
+  page,
+}) => {
+  await installFakeBridge(page, {
+    ...DEFAULT_CONFIG,
+    transcription_provider: "local-whisper",
+  });
+  await page.goto("/");
+  await waitForSettingsReady(page);
+
+  await expect(page.locator("#provider-select")).toHaveValue("local-whisper");
+  await page.locator("#start-button").click();
+  const start = await findCall(page, "start_live_transcription");
+  expect(start.args.config.transcription_provider).toBe("local-whisper");
+});
+
 // Start builds `mode` in `buildAppMode`. Save has to send that same object:
 // a missing `mode` deserializes as translate, and the host names live inside
 // it, so the next launch drops both.
