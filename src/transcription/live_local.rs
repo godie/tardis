@@ -398,33 +398,27 @@ where
         target_language: &target_lang,
     };
 
-    loop {
-        // Exit conditions: either the timer expires (CLI mode) or
-        // the stop signal was set (Tauri mode). When `seconds` is
-        // `None`, the time path is skipped and only the stop signal
-        // can break the loop; when `should_stop` is `Some`, the
-        // time path is bypassed so a long-running Tauri session
-        // with both parameters exits exclusively on the stop flag.
-        if stop_requested()
-            || (should_stop.is_none() && total_duration.is_some_and(|d| start.elapsed() >= d))
-        {
-            break;
-        }
-
-        thread::sleep(tick);
-
-        while let Some(samples) = mic.next_chunk(chunk_size) {
-            if stop_requested() {
-                break;
-            }
-            let avg_volume = calculate_average_volume(&samples);
+    let limit = SessionLimit {
+        started: start,
+        total_duration,
+        should_stop: should_stop.as_ref(),
+    };
+    // Checked before every pull, not only once the buffer runs dry.
+    // A source that always has another chunk never leaves `next_chunk`,
+    // so a check that sits outside that loop never runs again.
+    drain_chunks_until_session_ends(
+        || mic.next_chunk(chunk_size),
+        tick,
+        &limit,
+        |samples| {
+            let avg_volume = calculate_average_volume(samples);
             let is_speech = should_transcribe_chunk(avg_volume, threshold);
 
             // The frame that closes an utterance belongs to it, so buffer
             // before deciding. A non-speech frame outside an utterance is
             // never buffered: silence alone must not accumulate.
             if endpoint_state.is_open() || is_speech {
-                pending_samples.extend_from_slice(&samples);
+                pending_samples.extend_from_slice(samples);
             }
 
             match endpoint::advance(&mut endpoint_state, is_speech, &endpoint_config) {
@@ -449,7 +443,7 @@ where
                     // cancellation. The audio is dropped, not flushed.
                     if stop_requested() {
                         pending_samples.clear();
-                        break;
+                        return Ok(ChunkDrain::Stop);
                     }
                     utterance_index += 1;
                     let utterance = std::mem::take(&mut pending_samples);
@@ -461,8 +455,9 @@ where
                     }
                 }
             }
-        }
-    }
+            Ok(ChunkDrain::Continue)
+        },
+    )?;
 
     // Capture can stop mid-utterance. A timer-driven end (CLI) flushes the
     // last turn so it is not silently dropped; an explicit Stop drops it,
@@ -773,6 +768,65 @@ fn discard_blocked_capture(
     }
 }
 
+/// When the capture loop should leave.
+///
+/// A stop flag, when the caller supplied one, is the only way out: the
+/// timer is ignored, which is how a Tauri session runs until Stop. With
+/// no flag, `total_duration` is the window.
+struct SessionLimit<'a> {
+    started: Instant,
+    total_duration: Option<Duration>,
+    should_stop: Option<&'a LiveStop<'a>>,
+}
+
+impl SessionLimit<'_> {
+    fn reached(&self) -> bool {
+        if let Some(stop) = self.should_stop {
+            return stop.requested();
+        }
+        self.total_duration
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+    }
+}
+
+/// What one captured chunk told the drain to do next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkDrain {
+    /// Keep pulling chunks.
+    Continue,
+    /// Stop pulling. Stop was pressed before a model request, and the
+    /// outer check then ends the session.
+    Stop,
+}
+
+/// Pull chunks until the session limit or until `next_chunk` runs dry.
+///
+/// The limit has to be read before every pull. A source that never
+/// returns `None` stays inside the pull loop, and a check that runs only
+/// before that loop never gets another turn.
+fn drain_chunks_until_session_ends(
+    mut next_chunk: impl FnMut() -> Option<Vec<f32>>,
+    tick: Duration,
+    limit: &SessionLimit<'_>,
+    mut on_chunk: impl FnMut(&[f32]) -> Result<ChunkDrain>,
+) -> Result<()> {
+    loop {
+        if limit.reached() {
+            break;
+        }
+        thread::sleep(tick);
+        while !limit.reached() {
+            let Some(samples) = next_chunk() else {
+                break;
+            };
+            if on_chunk(&samples)? == ChunkDrain::Stop {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ===== Unit tests ========================================================
 
 #[cfg(test)]
@@ -960,6 +1014,66 @@ mod tests {
         assert_eq!(
             stop_flush(&state, &cfg, 16_000, StopCause::TimerExpired),
             StopFlush::Speak { frames: 1 }
+        );
+    }
+
+    /// A source that always has another chunk must still end when the
+    /// window elapses. The pull loop used to check the limit only after
+    /// `next_chunk` returned `None`, so this case never returned.
+    ///
+    /// `release` is the test's own bound. `cargo test` waits for every
+    /// spawned thread, so a drain that ignores the limit has to be told
+    /// to return `None` or the process sits there after the assertion
+    /// has already failed.
+    #[test]
+    fn live_capture_stops_at_its_limit_when_the_source_never_drains() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let release = Arc::new(AtomicBool::new(false));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let release_worker = Arc::clone(&release);
+        let pulls_worker = Arc::clone(&pulls);
+
+        let worker = thread::spawn(move || {
+            let limit = SessionLimit {
+                started: Instant::now(),
+                total_duration: Some(Duration::from_millis(50)),
+                should_stop: None,
+            };
+            drain_chunks_until_session_ends(
+                || {
+                    if release_worker.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    pulls_worker.fetch_add(1, Ordering::Relaxed);
+                    Some(vec![0.0; 4])
+                },
+                Duration::from_millis(1),
+                &limit,
+                |_| Ok(ChunkDrain::Continue),
+            )
+        });
+
+        let bound = Duration::from_secs(1);
+        let wait_started = Instant::now();
+        while !worker.is_finished() && wait_started.elapsed() < bound {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !worker.is_finished() {
+            release.store(true, Ordering::Relaxed);
+        }
+        worker
+            .join()
+            .expect("drain thread panicked")
+            .expect("drain returned an error");
+        assert!(
+            !release.load(Ordering::Relaxed),
+            "capture was still pulling chunks after its limit; the test had to stop the source"
+        );
+        assert!(
+            pulls.load(Ordering::Relaxed) >= 2,
+            "the never-draining source should have been pulled more than once"
         );
     }
 }
