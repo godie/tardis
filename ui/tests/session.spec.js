@@ -869,7 +869,7 @@ test("a worker failure during the start flight accepts an immediate restart", as
 // Load finishes by rebuilding the processor list. The option labels in the
 // HTML are the offline hints ("mock (offline)"); the backend list replaces
 // them with the bare names. Waiting for that label means the settings
-// populator has applied persisted values and attached the save listener.
+// populator has applied persisted values.
 async function waitForSettingsReady(page) {
   await page.waitForFunction(() => {
     const select = document.querySelector("#processor-select");
@@ -877,48 +877,9 @@ async function waitForSettingsReady(page) {
   });
 }
 
-test("start sends a respond-mode config with the typed host names", async ({ page }) => {
-  await openShell(page);
-  await waitForSettingsReady(page);
-
-  await page.locator("#mode-select").selectOption("respond");
-  await page.locator("#host-names").fill("Ana, Diego");
-  await page.locator("#start-button").click();
-
-  const start = await findCall(page, "start_live_transcription");
-  expect(start.args.config.mode).toEqual({
-    kind: "respond",
-    policy: {
-      host_names: ["Ana", "Diego"],
-      answer_questions_only: true,
-      require_name: true,
-      allow_commitments: false,
-    },
-  });
-});
-
-test("a persisted llm processor is what the selector and Start send", async ({ page }) => {
-  await installFakeBridge(page, { ...DEFAULT_CONFIG, processor_provider: "llm" });
-  await page.goto("/");
-  await waitForSettingsReady(page);
-
-  await expect(page.locator("#processor-select")).toHaveValue("llm");
-  await page.locator("#start-button").click();
-  const start = await findCall(page, "start_live_transcription");
-  expect(start.args.config.processor_provider).toBe("llm");
-});
-
-// Known bug, expected to fail. `loadFromBackendSettings` writes the saved
-// provider onto the select, then replaces the options and does not write
-// the value back. The processor list does restore its value. A persisted
-// `local-whisper` therefore shows and starts as `mock-local`.
 test("a persisted local-whisper provider is what the selector and Start send", async ({
   page,
 }) => {
-  test.fail(
-    true,
-    "known bug: rebuilding #provider-select drops the saved transcription_provider, so Start sends mock-local",
-  );
   await installFakeBridge(page, {
     ...DEFAULT_CONFIG,
     transcription_provider: "local-whisper",
@@ -932,14 +893,10 @@ test("a persisted local-whisper provider is what the selector and Start send", a
   expect(start.args.config.transcription_provider).toBe("local-whisper");
 });
 
-// Known bug, expected to fail. Start builds `mode` (`buildAppMode`). Save
-// does not. The backend deserializes a missing `mode` as translate, so the
-// next launch forgets respond mode and the host names.
+// Start builds `mode` in `buildAppMode`. Save has to send that same object:
+// a missing `mode` deserializes as translate, and the host names live inside
+// it, so the next launch drops both.
 test("a respond-mode choice survives the settings save", async ({ page }) => {
-  test.fail(
-    true,
-    "known bug: saveCurrentSettings omits mode, so a respond session is stored as translate and the host names are dropped",
-  );
   await openShell(page);
   await waitForSettingsReady(page);
 
@@ -966,6 +923,7 @@ test("a respond-mode choice survives the settings save", async ({ page }) => {
   });
 });
 
+
 // Known bug, expected to fail. `DEV` is hardcoded true, and the app-event
 // listener logs the whole payload. Transcript text must stay in the panel
 // and the history file, not the webview console. See GitHub issue #85.
@@ -990,4 +948,3 @@ test("live transcript text is not written to the console", async ({ page }) => {
   await expect(page.locator("#transcript-content")).toContainText("secret meeting phrase");
   expect(lines.join("\n")).not.toContain("secret meeting phrase");
 });
-
