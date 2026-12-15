@@ -457,6 +457,21 @@ mod tests {
     }
 
     #[test]
+    fn round_trip_preserves_notes_mode() {
+        let config = AppRuntimeConfig {
+            mode: AppMode::Notes,
+            ..AppRuntimeConfig::default()
+        };
+        let json = serialize_runtime_config(&config).expect("serialize must succeed");
+        assert!(
+            json.contains("\"kind\": \"notes\"") || json.contains("\"kind\":\"notes\""),
+            "notes must serialize under kind, got: {json}"
+        );
+        let loaded = deserialize_runtime_config(&json).expect("notes config must load");
+        assert_eq!(loaded.mode, AppMode::Notes);
+    }
+
+    #[test]
     fn corrupt_json_with_unknown_mode_kind_is_rejected() {
         // A wrong `kind` must be a parse error, not a silent fallback to
         // translate: silently switching modes is exactly the risk this
@@ -550,7 +565,7 @@ mod tests {
                     "\"  Ana \" and \"ana\" collapse to one normalized name"
                 );
             }
-            AppMode::Translate => panic!("the fixture is a respond config"),
+            AppMode::Translate | AppMode::Notes => panic!("the fixture is a respond config"),
         }
     }
 

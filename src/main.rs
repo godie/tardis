@@ -13,7 +13,7 @@
 //!   cargo run -- mock-transcribe-file <path> -> read a saved WAV from disk, run MockTranscriber on it
 //!   cargo run -- mock-translate        -> 10 s of mic, mock transcript + mock translation per chunk (en -> es)
 //!   cargo run -- local-transcribe-file [--provider <name>] <path> -> send a WAV file to a LocalTranscriptionProvider (default local-whisper)
-//!   cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] -> utterance-by-utterance live transcription (defaults: mock-local, mock, mock, mic)
+//!   cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] -> utterance-by-utterance live transcription (defaults: mock-local, mock, mock, mic, translate). `--mode notes` transcribes and stops. `--file` runs that path on one WAV and does not open a microphone.
 //!   cargo run -- say-text "<text>"  -> speak one line through the local Piper TTS server + the real output device (needs Docker + a sound device)
 //!   cargo run -- llm-translate-text "<text>"                 -> one real LLM round-trip, no mic (needs the LLM server)
 //!   cargo run -- settings-default                           -> print the default AppRuntimeConfig as pretty JSON
@@ -77,7 +77,7 @@ fn main() -> Result<()> {
         Some(other) => {
             eprintln!("Unknown mode: {other}");
             eprintln!(
-                "Usage: cargo run [-- devices [--output] [--source mic|system] | -- mic | -- mic-5s | -- record-5s | -- chunk-test | -- mock-transcribe | -- save-chunks-test | -- mock-transcribe-file <path> | -- mock-translate | -- local-transcribe-file [--provider <name>] <path> | -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] | -- say-text \"<text>\" | -- llm-translate-text \"<text>\" | -- app-mock-flow | -- mock-voice-flow | -- utterance-test | -- settings-default | -- settings-validate <path>]"
+                "Usage: cargo run [-- devices [--output] [--source mic|system] | -- mic | -- mic-5s | -- record-5s | -- chunk-test | -- mock-transcribe | -- save-chunks-test | -- mock-transcribe-file <path> | -- mock-translate | -- local-transcribe-file [--provider <name>] <path> | -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] | -- say-text \"<text>\" | -- llm-translate-text \"<text>\" | -- app-mock-flow | -- mock-voice-flow | -- utterance-test | -- settings-default | -- settings-validate <path>]"
             );
             std::process::exit(2);
         }
@@ -511,6 +511,9 @@ fn run_mock_translate() -> Result<()> {
 /// of playing, no sound device required). Pass `--synthesizer piper`
 /// to speak replies through the local Piper TTS server and the real
 /// output device, optionally `--device <substring>` to pick it.
+/// `--mode notes` transcribes each utterance and stops: no processor,
+/// no synthesizer, no playback. `--file <wav>` runs that notes path on
+/// one file and does not open a capture device.
 ///
 /// The CLI builds the [`AppRuntimeConfig`] itself and calls the
 /// canonical driver, the same one the Tauri shell uses.
@@ -530,8 +533,10 @@ fn run_live_local_transcribe() -> Result<()> {
     let mut input_device: Option<String> = None;
     let mut player_device: Option<String> = None;
     let mut host_names: Vec<String> = Vec::new();
-    let mut wants_respond = false;
+    let mut requested_mode = RequestedMode::Translate;
     let mut dry_run = false;
+    let mut wav_file: Option<String> = None;
+    let mut source_was_set = false;
 
     // [0] = binary path, [1] = "live-local-transcribe"; start at [2].
     let mut i = 2;
@@ -544,54 +549,61 @@ fn run_live_local_transcribe() -> Result<()> {
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--synthesizer", "piper")? {
             synthesizer_name = value;
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--source", "system")? {
+            source_was_set = true;
             audio_source = value.parse::<AudioSource>().map_err(|e| anyhow!("{e}"))?;
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--input-device", "<device id>")?
         {
             input_device = Some(value.trim().to_string());
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--device", "<output device>")? {
             player_device = Some(value.trim().to_string());
-        } else if let Some(value) = flag_value(arg, &args, &mut i, "--mode", "respond")? {
-            match value.to_lowercase().trim() {
-                "translate" => {}
-                "respond" => wants_respond = true,
-                other => {
-                    return Err(anyhow!(
-                        "unknown mode \"{other}\": valid values are translate, respond"
-                    ));
-                }
+        } else if let Some(value) = flag_value(arg, &args, &mut i, "--mode", "notes")? {
+            requested_mode = parse_requested_mode(&value)?;
+        } else if let Some(value) = flag_value(arg, &args, &mut i, "--file", "<wav>")? {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(anyhow!("--file requires a WAV path"));
             }
+            wav_file = Some(trimmed.to_string());
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--host", "<name>")? {
             host_names.push(value.trim().to_string());
         } else if arg == "--dry-run" {
             dry_run = true;
         } else {
             return Err(anyhow!(
-                "unexpected argument: {arg}\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--device <output device>] [--mode translate|respond --host <name>] [--dry-run]"
+                "unexpected argument: {arg}\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--device <output device>] [--mode translate|respond|notes] [--host <name>] [--dry-run] [--file <wav>]"
             ));
         }
         i += 1;
     }
-    if dry_run && !wants_respond {
-        return Err(anyhow!(
-            "--dry-run only means something in --mode respond: translate has no decision step"
-        ));
+    if dry_run && !matches!(requested_mode, RequestedMode::Respond) {
+        return Err(anyhow!("--dry-run only means something in --mode respond"));
     }
-    if !wants_respond && !host_names.is_empty() {
+    if !matches!(requested_mode, RequestedMode::Respond) && !host_names.is_empty() {
         return Err(anyhow!(
             "--host is a respond-mode flag: add --mode respond or drop it"
         ));
     }
-    let mode = if wants_respond {
-        AppMode::Respond {
+    if wav_file.is_some() && !matches!(requested_mode, RequestedMode::Notes) {
+        return Err(anyhow!(
+            "--file is the no-microphone path for --mode notes; drop --file or pass --mode notes"
+        ));
+    }
+    if wav_file.is_some() && (source_was_set || input_device.is_some()) {
+        return Err(anyhow!(
+            "--file reads one WAV and does not open a capture device; drop --source and --input-device"
+        ));
+    }
+    let mode = match requested_mode {
+        RequestedMode::Respond => AppMode::Respond {
             policy: crate::processor::processor::RespondPolicy {
                 host_names,
                 answer_questions_only: true,
                 require_name: true,
                 allow_commitments: false,
             },
-        }
-    } else {
-        AppMode::Translate
+        },
+        RequestedMode::Translate => AppMode::Translate,
+        RequestedMode::Notes => AppMode::Notes,
     };
 
     let config = AppRuntimeConfig {
@@ -616,22 +628,52 @@ fn run_live_local_transcribe() -> Result<()> {
     // names the captured loopback must fail here, not echo on the first
     // utterance.
     validate_runtime_config(&config).map_err(|e| anyhow!("invalid session config: {e}"))?;
+    if let Some(path) = wav_file {
+        return transcription::live_local::run_notes_file(
+            &config,
+            std::path::Path::new(&path),
+            print_live_event,
+        );
+    }
     transcription::live_local::run_live_local_transcription_with_config_and_events(
         config,
         std::path::Path::new(config::LIVE_CHUNKS_DIR),
         Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
         None,
-        |event| {
-            // Errors go to stderr so redirecting stdout keeps the
-            // transcript clean and scripts can detect failures.
-            match event {
-                AppEvent::Error(_) => {
-                    eprintln!("{}", format_app_event_for_console(&event))
-                }
-                _ => println!("{}", format_app_event_for_console(&event)),
-            }
-        },
+        print_live_event,
     )
+}
+
+/// Which `--mode` the CLI was asked for, before respond's host list is
+/// attached. Notes and translate carry no extra payload.
+#[derive(Debug)]
+enum RequestedMode {
+    Translate,
+    Respond,
+    Notes,
+}
+
+/// Parse `--mode`. Case-insensitive and trimmed, because it comes from a
+/// shell. An unknown value lists the accepted names.
+fn parse_requested_mode(value: &str) -> Result<RequestedMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "translate" => Ok(RequestedMode::Translate),
+        "respond" => Ok(RequestedMode::Respond),
+        "notes" => Ok(RequestedMode::Notes),
+        other => Err(anyhow!(
+            "unknown mode \"{other}\": valid values are translate, respond, notes"
+        )),
+    }
+}
+
+/// Errors go to stderr so redirecting stdout keeps the transcript clean
+/// and scripts can detect failures.
+fn print_live_event(event: AppEvent) {
+    let line = format_app_event_for_console(&event);
+    match event {
+        AppEvent::Error(_) => eprintln!("{line}"),
+        _ => println!("{line}"),
+    }
 }
 
 /// Parse one `--flag value` / `--flag=value` occurrence at `args[i]`.
@@ -651,7 +693,7 @@ fn flag_value(
         let next = *i + 1;
         let value = args.get(next).ok_or_else(|| {
             anyhow!(
-                "{flag} requires a value (e.g. {flag} {missing_example})\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>]"
+                "{flag} requires a value (e.g. {flag} {missing_example})\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--mode translate|respond|notes] [--file <wav>]"
             )
         })?;
         (value.clone(), true)
@@ -746,5 +788,33 @@ fn run_local_transcribe_file() -> Result<()> {
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RequestedMode;
+    use super::parse_requested_mode;
+
+    #[test]
+    fn parse_requested_mode_accepts_notes() {
+        assert!(matches!(
+            parse_requested_mode(" notes ").unwrap(),
+            RequestedMode::Notes
+        ));
+        assert!(matches!(
+            parse_requested_mode("NOTES").unwrap(),
+            RequestedMode::Notes
+        ));
+    }
+
+    #[test]
+    fn parse_requested_mode_lists_the_three_names() {
+        let err = parse_requested_mode("interrogate").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("interrogate"), "got: {msg}");
+        assert!(msg.contains("translate"), "got: {msg}");
+        assert!(msg.contains("respond"), "got: {msg}");
+        assert!(msg.contains("notes"), "got: {msg}");
     }
 }
