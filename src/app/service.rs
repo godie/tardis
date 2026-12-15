@@ -21,8 +21,8 @@
 //! service would invite state-split bugs where two callers
 //! observe divergent `last_transcript` values.
 
-use super::config::{AppRuntimeConfig, validate_runtime_config};
-use super::events::{AppEvent, AppOutputEvent, AppStatus, AppTranscriptEvent};
+use super::config::{AppRuntimeConfig, AudioSource, validate_runtime_config};
+use super::events::{AppEvent, AppOutputEvent, AppStatus, AppTranscriptEvent, TranscriptSpeaker};
 use super::live_events::build_error_event;
 use super::state::AppState;
 use crate::processor::processor::{ProcessMode, Processor};
@@ -148,14 +148,18 @@ impl AppService {
         let mut events = Vec::with_capacity(2);
 
         // 1. Synthesise + emit transcript.
+        // Synthetic flow: the text is supplied by the caller, no audio
+        // was ever captured. Attribute it to the host microphone, which
+        // is the source every session used before system audio existed.
+        let source = AudioSource::Mic;
         let transcript_event = AppTranscriptEvent {
             chunk_index: SYNTHETIC_CHUNK_INDEX,
             text: transcript_text.to_string(),
             provider: self.state.config.transcription_provider.clone(),
             is_final: true,
-            // Synthetic flow: the text is supplied by the caller, no audio
-            // was ever captured, so there is no duration to report.
             duration_ms: 0,
+            source,
+            speaker: TranscriptSpeaker::from_audio_source(source),
         };
         events.push(self.state.apply_transcript(transcript_event));
 

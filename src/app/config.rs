@@ -82,6 +82,19 @@ pub enum AudioSource {
     System,
 }
 
+impl AudioSource {
+    /// Wire and console label: `"mic"` or `"system"`.
+    ///
+    /// Same spelling serde emits for this enum, so a transcript line
+    /// and a `runtime.json` name the source the same way.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Mic => "mic",
+            Self::System => "system",
+        }
+    }
+}
+
 impl std::str::FromStr for AudioSource {
     type Err = String;
 
@@ -1393,6 +1406,14 @@ mod tests {
     #[test]
     fn default_audio_source_is_the_microphone() {
         assert_eq!(AppRuntimeConfig::default().audio_source, AudioSource::Mic);
+    }
+
+    #[test]
+    fn audio_source_labels_match_the_json_names() {
+        for source in [AudioSource::Mic, AudioSource::System] {
+            let json = serde_json::to_string(&source).expect("source serializes");
+            assert_eq!(json, format!("\"{}\"", source.as_label()));
+        }
     }
 
     #[test]

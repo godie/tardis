@@ -442,6 +442,7 @@ where
         process_mode: process_mode.as_ref(),
         synthesizer: synthesizer.as_deref(),
         transcript_only,
+        audio_source: config.audio_source,
         on_event: &on_event,
         output_dir,
         sample_rate,
@@ -643,6 +644,9 @@ struct UtteranceStages<'a, F> {
     /// processor or synthesizer call, including when a caller attached
     /// those stages by mistake.
     transcript_only: bool,
+    /// Capture source for every utterance in this session. The transcript
+    /// event's speaker is derived from it.
+    audio_source: AudioSource,
     on_event: &'a F,
     output_dir: &'a Path,
     sample_rate: u32,
@@ -725,6 +729,7 @@ where
                     self.provider_name.to_string(),
                     true,
                     duration_ms,
+                    self.audio_source,
                 ));
 
                 if self.transcript_only {
@@ -854,6 +859,7 @@ where
         process_mode: None,
         synthesizer: None,
         transcript_only: true,
+        audio_source: config.audio_source,
         on_event: &on_event,
         output_dir: wav_path.parent().unwrap_or_else(|| Path::new(".")),
         // `run` writes a WAV and reads these. This path transcribes an existing file.
@@ -1233,6 +1239,7 @@ mod tests {
             process_mode: Some(&mode),
             synthesizer: Some(&bomb),
             transcript_only: true,
+            audio_source: AudioSource::Mic,
             on_event: &|event| events.lock().expect("events").push(event),
             output_dir: &dir,
             sample_rate: 16_000,
@@ -1254,6 +1261,50 @@ mod tests {
                 assert_eq!(transcript.chunk_index, 1);
                 assert!(transcript.is_final);
                 assert_eq!(transcript.duration_ms, 1_000);
+                assert_eq!(transcript.source, AudioSource::Mic);
+                assert_eq!(
+                    transcript.speaker,
+                    crate::app::events::TranscriptSpeaker::You
+                );
+            }
+            other => panic!("expected one transcript, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_audio_transcript_is_attributed_to_remote() {
+        let dir = fresh_dir("remote");
+        let wav = write_one_second_wav(&dir);
+        let provider = MockLocalProvider::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let stages = UtteranceStages {
+            provider: &provider,
+            provider_name: "mock-local",
+            processor: None,
+            process_mode: None,
+            synthesizer: None,
+            transcript_only: true,
+            audio_source: AudioSource::System,
+            on_event: &|event| events.lock().expect("events").push(event),
+            output_dir: &dir,
+            sample_rate: 16_000,
+            channels: 1,
+            chunk_duration_ms: 1_000,
+            target_language: "es",
+        };
+
+        let spoke = stages.transcribe_process_and_speak(1, 1_000, &wav, None);
+
+        assert!(!spoke);
+        let events = events.lock().expect("events");
+        match &events[0] {
+            AppEvent::Transcript(transcript) => {
+                assert_eq!(transcript.source, AudioSource::System);
+                assert_eq!(
+                    transcript.speaker,
+                    crate::app::events::TranscriptSpeaker::Remote
+                );
             }
             other => panic!("expected one transcript, got {other:?}"),
         }
@@ -1281,6 +1332,7 @@ mod tests {
             process_mode: Some(&mode),
             synthesizer: Some(&synthesizer),
             transcript_only: false,
+            audio_source: AudioSource::Mic,
             on_event: &|event| events.lock().expect("events").push(event),
             output_dir: std::path::Path::new("."),
             sample_rate: 16_000,
@@ -1338,6 +1390,11 @@ mod tests {
         assert_eq!(transcript.text, "mock transcript for sample.wav");
         assert_eq!(transcript.provider, "mock-local");
         assert_eq!(transcript.duration_ms, 1_000);
+        assert_eq!(transcript.source, AudioSource::Mic);
+        assert_eq!(
+            transcript.speaker,
+            crate::app::events::TranscriptSpeaker::You
+        );
         assert!(!events.iter().any(|event| matches!(
             event,
             AppEvent::Output(_) | AppEvent::Speech(_) | AppEvent::Error(_)

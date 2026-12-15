@@ -371,6 +371,9 @@ fn run_mock_voice_flow() -> Result<()> {
         true,
         // Synthetic text: this flow never captured audio.
         0,
+        // No capture device. The host microphone is the attribution a
+        // text-only flow has always had.
+        AudioSource::Mic,
     ));
 
     // 2. Process (translate mode; `build_processor` dispatch).

@@ -305,7 +305,8 @@ pub fn apply_app_event_to_session(session: &mut TranscriptSession, event: &AppEv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::events::{AppErrorEvent, AppStatus};
+    use crate::app::config::AudioSource;
+    use crate::app::events::{AppErrorEvent, AppStatus, TranscriptSpeaker};
     use crate::processor::processor::OutputKind;
 
     fn sample_transcript_event(chunk: usize, text: &str) -> AppTranscriptEvent {
@@ -315,6 +316,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         }
     }
 
@@ -375,6 +378,8 @@ mod tests {
             provider: "local-whisper".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         };
         let entry = transcript_entry_from_event(&event);
         assert_eq!(entry.provider.as_deref(), Some("local-whisper"));
@@ -388,6 +393,8 @@ mod tests {
             provider: "p".to_string(),
             is_final: false,
             duration_ms: 900,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         };
         let entry = transcript_entry_from_event(&event);
         assert!(!entry.is_final);
@@ -762,6 +769,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         }
     }
 

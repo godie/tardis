@@ -9,8 +9,9 @@
 //! All helpers are pure (no I/O, no CPAL, no network) and
 //! unit-testable in isolation.
 
+use crate::app::config::AudioSource;
 use crate::app::events::{
-    AppErrorEvent, AppEvent, AppOutputEvent, AppSpeechEvent, AppTranscriptEvent,
+    AppErrorEvent, AppEvent, AppOutputEvent, AppSpeechEvent, AppTranscriptEvent, TranscriptSpeaker,
 };
 use crate::processor::processor::Output;
 
@@ -24,12 +25,15 @@ use crate::processor::processor::Output;
 /// * `is_final` — `true` for terminal outputs of a chunk.
 /// * `duration_ms` — length of the captured audio in milliseconds;
 ///   `0` when the flow is synthetic and no audio was captured.
+/// * `source` — capture device this line came from. The speaker is
+///   derived from it (`Mic` → `You`, `System` → `Remote`).
 pub fn build_transcript_event(
     chunk_index: usize,
     text: String,
     provider: String,
     is_final: bool,
     duration_ms: u64,
+    source: AudioSource,
 ) -> AppEvent {
     AppEvent::Transcript(AppTranscriptEvent {
         chunk_index,
@@ -37,6 +41,8 @@ pub fn build_transcript_event(
         provider,
         is_final,
         duration_ms,
+        source,
+        speaker: TranscriptSpeaker::from_audio_source(source),
     })
 }
 
@@ -103,19 +109,35 @@ pub fn build_error_event(message: impl Into<String>) -> AppEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::config::AudioSource;
+    use crate::app::events::TranscriptSpeaker;
     use crate::processor::processor::{BlockReason, OutputKind};
 
     // ---- build_transcript_event ----------------------------------------
 
     #[test]
     fn build_transcript_event_creates_transcript_variant() {
-        let e = build_transcript_event(1, "hello".to_string(), "mock-local".to_string(), true, 0);
+        let e = build_transcript_event(
+            1,
+            "hello".to_string(),
+            "mock-local".to_string(),
+            true,
+            0,
+            AudioSource::Mic,
+        );
         assert!(matches!(e, AppEvent::Transcript(_)));
     }
 
     #[test]
     fn transcript_event_includes_chunk_index() {
-        let e = build_transcript_event(7, "hi".to_string(), "p".to_string(), true, 1_500);
+        let e = build_transcript_event(
+            7,
+            "hi".to_string(),
+            "p".to_string(),
+            true,
+            1_500,
+            AudioSource::Mic,
+        );
         if let AppEvent::Transcript(t) = &e {
             assert_eq!(t.chunk_index, 7);
         } else {
@@ -131,6 +153,7 @@ mod tests {
             "local-whisper".to_string(),
             true,
             2_000,
+            AudioSource::Mic,
         );
         if let AppEvent::Transcript(t) = &e {
             assert_eq!(t.provider, "local-whisper");
@@ -141,7 +164,14 @@ mod tests {
 
     #[test]
     fn transcript_event_includes_final_flag() {
-        let e = build_transcript_event(1, "hi".to_string(), "p".to_string(), false, 0);
+        let e = build_transcript_event(
+            1,
+            "hi".to_string(),
+            "p".to_string(),
+            false,
+            0,
+            AudioSource::Mic,
+        );
         if let AppEvent::Transcript(t) = &e {
             assert!(!t.is_final);
         } else {
@@ -151,11 +181,52 @@ mod tests {
 
     #[test]
     fn transcript_event_carries_captured_audio_duration() {
-        let e = build_transcript_event(1, "hi".to_string(), "p".to_string(), true, 4_320);
+        let e = build_transcript_event(
+            1,
+            "hi".to_string(),
+            "p".to_string(),
+            true,
+            4_320,
+            AudioSource::Mic,
+        );
         if let AppEvent::Transcript(t) = &e {
             assert_eq!(t.duration_ms, 4_320);
         } else {
             panic!("expected Transcript, got {e:?}");
+        }
+    }
+
+    #[test]
+    fn transcript_event_derives_the_speaker_from_the_capture_source() {
+        let mic = build_transcript_event(
+            1,
+            "hi".to_string(),
+            "p".to_string(),
+            true,
+            0,
+            AudioSource::Mic,
+        );
+        let system = build_transcript_event(
+            1,
+            "hi".to_string(),
+            "p".to_string(),
+            true,
+            0,
+            AudioSource::System,
+        );
+        match mic {
+            AppEvent::Transcript(t) => {
+                assert_eq!(t.source, AudioSource::Mic);
+                assert_eq!(t.speaker, TranscriptSpeaker::You);
+            }
+            other => panic!("expected Transcript, got {other:?}"),
+        }
+        match system {
+            AppEvent::Transcript(t) => {
+                assert_eq!(t.source, AudioSource::System);
+                assert_eq!(t.speaker, TranscriptSpeaker::Remote);
+            }
+            other => panic!("expected Transcript, got {other:?}"),
         }
     }
 
