@@ -49,7 +49,8 @@ fn stop_during_a_hanging_whisper_returns_promptly() {
         }
     });
 
-    let client = LocalWhisperClient::new(format!("http://{address}"), "base", None);
+    let client = LocalWhisperClient::new(format!("http://{address}"), "base", None)
+        .expect("build Whisper client");
     let accepted_for_stop = Arc::clone(&accepted);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_for_ctrlc = Arc::clone(&stop_flag);
