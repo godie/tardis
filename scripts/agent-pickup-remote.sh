@@ -25,3 +25,7 @@ if ! result="$(instabox ssh "${BOX}" -- 'sh -c "nohup /data/home/tardis/scripts/
   exit 1
 fi
 echo "${result}"
+
+# Second tick: review one new feat/agent-* PR (comment-only, see agent-pr-review.sh).
+instabox ssh "${BOX}" -- 'sh -c "nohup /data/home/tardis/scripts/agent-pr-review.sh >> /data/home/tardis/output/agent-runs/trigger.log 2>&1 & echo review dispatch pid \$!"' 2>&1 \
+  || echo "$(date -u '+%FT%TZ') dispatcher: review dispatch to ${BOX} failed" | tee -a "${LOG}"
