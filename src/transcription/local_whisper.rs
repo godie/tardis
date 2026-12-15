@@ -199,7 +199,22 @@ impl LocalWhisperClient {
             .build()
             .context("building reqwest blocking client")?;
 
-        let response = client.post(url).multipart(form).send().map_err(|err| {
+        // A streamed multipart body is sent on a rendezvous channel, and
+        // the blocking client waits for that send before it reads the
+        // response. Connection refused drops the channel first, so
+        // `send` returns a body disconnect (`is_connect()` is false) and
+        // the Docker hint below is skipped. Bytes have no channel, so
+        // the connect error is the one `execute` returns.
+        let mut request = client
+            .post(url)
+            .multipart(form)
+            .build()
+            .context("building local transcription request")?;
+        if let Some(body) = request.body_mut().as_mut() {
+            body.buffer().context("buffering multipart upload")?;
+        }
+
+        let response = client.execute(request).map_err(|err| {
             if err.is_timeout() {
                 request_timeout_error(url, "did not answer", timeout, audio_ms)
             } else if err.is_connect() {
