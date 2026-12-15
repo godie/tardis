@@ -42,7 +42,7 @@ pub fn maybe_run() -> Option<Result<()>> {
             _ => return Err(anyhow!("invalid Whisper worker arguments")),
         };
         let reply = LocalWhisperClient::new(base_url.as_str(), model.as_str(), language)
-            .transcribe_wav_file(path)
+            .and_then(|client| client.transcribe_wav_file(path))
             .map_err(|err| err.to_string());
         let mut stdout = io::stdout().lock();
         serde_json::to_writer(&mut stdout, &reply).context("writing Whisper worker reply")?;

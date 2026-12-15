@@ -120,7 +120,8 @@ fn stop_during_inflight_whisper_request_ends_before_the_deadline() {
     listener.set_nonblocking(true).expect("nonblocking");
     let address = listener.local_addr().expect("local addr");
     let wav = TestWav::new();
-    let client = LocalWhisperClient::new(format!("http://{address}"), "base", Some("en".into()));
+    let client = LocalWhisperClient::new(format!("http://{address}"), "base", Some("en".into()))
+        .expect("build Whisper client");
     let stop = AtomicBool::new(false);
     let held: Mutex<Option<TcpStream>> = Mutex::new(None);
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
