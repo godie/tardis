@@ -20,6 +20,9 @@ const processorSelect = document.querySelector("#processor-select");
 const modeSelect = document.querySelector("#mode-select");
 const hostNamesInput = document.querySelector("#host-names");
 const inputDeviceSelect = document.querySelector("#input-device");
+const inputDeviceLabel = document.querySelector("#input-device-label");
+const audioSourceSelect = document.querySelector("#audio-source");
+const audioSourceHint = document.querySelector("#audio-source-hint");
 const chunkDurationMsInput = document.querySelector("#chunk-duration-ms");
 const volumeThresholdInput = document.querySelector("#volume-threshold");
 const hangoverMsInput = document.querySelector("#hangover-ms");
@@ -37,6 +40,7 @@ const SESSION_SETTINGS_INPUTS = [
   modeSelect,
   hostNamesInput,
   inputDeviceSelect,
+  audioSourceSelect,
   sourceLanguage,
   targetLanguage,
   chunkDurationMsInput,
@@ -54,11 +58,9 @@ const DEV = true; // Set to false before release to suppress console logs
 // webview's DOM for the rest of the session.
 const MAX_HISTORY_ROWS = 200;
 
-// The persisted capture source. The panel has no source control yet (the
-// CLI and `runtime.json` select it), but Start and Save must send the loaded
-// value back: omitting it lets serde's default silently turn a system
-// session into a microphone session.
-let currentAudioSource = "mic";
+// Wire values of `AudioSource`. A saved `both` has to be one of these or
+// the select falls back to `mic` and the next save overwrites the file.
+const AUDIO_SOURCES = ["mic", "system", "both"];
 
 // Append one row to a history panel and retire the oldest rows past the cap,
 // keeping the newest row in view.
@@ -117,10 +119,10 @@ function setLiveError(message) {
 }
 
 // One row per transcribed utterance. The panel used to overwrite its text,
-// so only the newest sentence survived; the list keeps the whole session and
-// each row carries the two facts that make a row readable later: when it was
-// heard, and how much audio it came from.
-function appendTranscript(text, durationMs, provider) {
+// so only the newest sentence survived; the list keeps the whole session.
+// Each row shows when it was heard and how much audio it came from. A both
+// session also names the side (`You` or `Remote`).
+function appendTranscript(text, durationMs, provider, speaker) {
   if (!text) return;
   if (transcriptEmpty) transcriptEmpty.hidden = true;
 
@@ -141,6 +143,11 @@ function appendTranscript(text, durationMs, provider) {
   const meta = document.createElement("span");
   meta.className = "history-meta";
   const parts = [];
+  // Mic-only and system-only sessions are one side, so a speaker on every
+  // row is noise. Both captures two sides; the backend names them `You`
+  // and `Remote`, and a transcript never carries `both`.
+  const who = transcriptSpeakerLabel(speaker);
+  if (who) parts.push(who);
   if (Number.isFinite(Number(durationMs)) && Number(durationMs) > 0) {
     parts.push(`${(Number(durationMs) / 1000).toFixed(1)} s`);
   }
@@ -295,6 +302,54 @@ if (sourceLanguage) {
   sourceLanguage.addEventListener("change", updateLanguageHint);
 }
 
+// The value Start and Save send. Anything outside the three wire values
+// would be a bug in the option list; `mic` is what serde would default.
+function selectedAudioSource() {
+  const value = audioSourceSelect ? audioSourceSelect.value : "mic";
+  return AUDIO_SOURCES.includes(value) ? value : "mic";
+}
+
+// `You` and `Remote` are the only speaker labels a transcript event
+// carries. `both` is a session source, never an utterance source.
+function transcriptSpeakerLabel(speaker) {
+  if (selectedAudioSource() !== "both") return "";
+  if (speaker !== "You" && speaker !== "Remote") return "";
+  return speaker;
+}
+
+// `input_device` is the microphone for `mic` and `both`, and the loopback
+// for `system`. With `both` the loopback is the first system-audio device;
+// the backend does not take a second id for it.
+function syncAudioSourceField() {
+  const source = selectedAudioSource();
+  let inputLabel = "Input";
+  let hint = "";
+  if (source === "system") {
+    inputLabel = "System device";
+    hint = "Picks which system-audio device to capture.";
+  } else if (source === "both") {
+    inputLabel = "Microphone";
+    hint = "Picks the microphone. System audio is the first loopback device.";
+  }
+  if (inputDeviceLabel) inputDeviceLabel.textContent = inputLabel;
+  if (audioSourceHint) {
+    audioSourceHint.hidden = hint.length === 0;
+    audioSourceHint.textContent = hint;
+  }
+  if (inputDeviceSelect) {
+    if (hint) {
+      inputDeviceSelect.setAttribute("aria-describedby", "audio-source-hint");
+    } else {
+      inputDeviceSelect.removeAttribute("aria-describedby");
+    }
+  }
+}
+
+if (audioSourceSelect) {
+  audioSourceSelect.addEventListener("change", syncAudioSourceField);
+  syncAudioSourceField();
+}
+
 // The host names input only matters in respond mode; in translate mode
 // it is disabled so Start cannot silently pair host names with a mode
 // that ignores them.
@@ -413,7 +468,7 @@ async function startLiveTranscription() {
     // `""` is the "System default" option; the backend reads `null` as
     // "let the OS choose".
     input_device: inputDeviceSelect.value || null,
-    audio_source: currentAudioSource,
+    audio_source: selectedAudioSource(),
   };
 
   try {
@@ -554,7 +609,12 @@ function setupEventListener() {
       }
       case "transcript": {
         if (payload.text) {
-          appendTranscript(payload.text, payload.duration_ms, payload.provider);
+          appendTranscript(
+            payload.text,
+            payload.duration_ms,
+            payload.provider,
+            payload.speaker,
+          );
           setLiveError("");
         }
         break;
@@ -694,10 +754,14 @@ async function loadFromBackendSettings() {
     if (typeof defaults.input_device === "string") {
       savedDevice = defaults.input_device;
     }
-    if (defaults.audio_source === "system" || defaults.audio_source === "mic") {
-      currentAudioSource = defaults.audio_source;
+    if (audioSourceSelect && AUDIO_SOURCES.includes(defaults.audio_source)) {
+      audioSourceSelect.value = defaults.audio_source;
     }
   }
+
+  // Setting the select from the file does not fire `change`, so the
+  // input label and the hint would otherwise stay on the microphone.
+  syncAudioSourceField();
 
   try {
     const providers = await invoke("get_supported_transcription_providers");
@@ -831,7 +895,7 @@ async function saveCurrentSettings() {
     min_speech_ms: endpointing.min_speech_ms,
     max_utterance_ms: endpointing.max_utterance_ms,
     input_device: inputDeviceSelect.value || null,
-    audio_source: currentAudioSource,
+    audio_source: selectedAudioSource(),
   };
   try {
     await invoke("save_runtime_settings", { config });

@@ -540,6 +540,21 @@ select[aria-invalid="true"] {
   max-width: 100%;
 }
 
+/* Own row under the controls, so the sentence does not stretch the
+   source select and knock the other fields off their baseline. */
+.source-hint {
+  flex: 1 0 100%;
+  margin: 0;
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+@media (min-width: 881px) {
+  .source-hint {
+    text-align: right;
+  }
+}
+
 .live-error {
   margin: 12px 0 0;
   padding: 12px 14px;
