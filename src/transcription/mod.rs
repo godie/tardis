@@ -78,6 +78,8 @@ pub trait LocalTranscriptionProvider {
     /// silence. `stop == None` is file transcription and runs to the
     /// provider's deadline. A provider that can block must notice the
     /// flag while the request is in flight, not only before it starts.
+    /// `local-whisper` does that by killing its worker process, which
+    /// closes the HTTP connection. There is no second wait-and-poll path.
     fn transcribe(&self, file_path: &str, stop: Option<&LiveStop<'_>>) -> Result<Option<String>>;
 
     /// Transcribe a live utterance. `Ok(None)` means Stop cancelled it,
