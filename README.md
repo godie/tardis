@@ -190,7 +190,7 @@ the same way and never reaches the processor.
 | --- | --- | --- |
 | `translate` (default) | Renders every speech segment in the target language. | n/a — it never decides, it restates. |
 | `respond` | Answers as the host. Only the named host's questions get an answer; everything else stays silent. | Two independent lexical layers: the classifier (`processor::decision`) and the reply guard (`processor::guard`). A commitment-shaped request (dates, money, "can you … by …") is surfaced as a suggestion and never spoken; a generated reply carrying a date, an acceptance word or an amount is blocked, shown in the UI, and not synthesized. `allow_commitments` is refused by validation in v1: a product promise, not a TODO. |
-| `notes` | Transcribes every speech segment and stops. No processor, no synthesizer, no playback. `--file <wav>` runs one file without a microphone. | n/a — it does not generate a reply. |
+| `notes` | Transcribes every speech segment and stops. No processor, no synthesizer, no playback. Ctrl-C ends the live session with `[status] stopped` and leaves the captured WAVs in `output/live_chunks`. `--file <wav>` runs one 16 kHz mono 16-bit WAV without a microphone; any other rate or channel count is an error. | n/a — it does not generate a reply. |
 
 ```bash
 cargo run -- live-local-transcribe --mode notes --provider mock-local --file path/to/clip.wav
