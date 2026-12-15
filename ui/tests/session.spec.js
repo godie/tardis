@@ -352,6 +352,126 @@ test("start sends the whole runtime config and locks the panel", async ({ page }
   }
 });
 
+// Notes stops after the transcript. A persisted `{"kind":"notes"}` must
+// come back as notes, Save and Start must send that kind, and the process
+// controls (target language, host names, processor, rendered output) leave
+// until the mode changes back.
+test("notes mode loads, saves, and is what Start sends", async ({ page }) => {
+  await installFakeBridge(page, {
+    ...DEFAULT_CONFIG,
+    mode: { kind: "notes" },
+    target_language: "ja",
+    processor_provider: "llm",
+  });
+  await page.goto("/");
+  await waitForSettingsReady(page);
+
+  const mode = page.locator("#mode-select");
+  await expect(mode).toHaveValue("notes");
+  await expect(page.locator("#target-language-field")).toBeHidden();
+  await expect(page.locator("#host-names-field")).toBeHidden();
+  await expect(page.locator("#processor-field")).toBeHidden();
+  await expect(page.locator("#output-panel")).toBeHidden();
+  await expect(page.locator("#source-language")).toBeEnabled();
+  await expect(page.locator("#provider-select")).toBeEnabled();
+  await expect(page.locator("#chunk-duration-ms")).toBeEnabled();
+  await expect(page.locator("#min-speech-ms")).toBeEnabled();
+  await expect(page.locator("#language-hint")).toContainText("stops there");
+
+  await mode.selectOption("translate");
+  await expect(page.locator("#target-language-field")).toBeVisible();
+  await expect(page.locator("#target-language")).toBeEnabled();
+  await expect(page.locator("#target-language")).toHaveValue("ja");
+  await expect(page.locator("#processor-field")).toBeVisible();
+  await expect(page.locator("#processor-select")).toBeEnabled();
+  await expect(page.locator("#processor-select")).toHaveValue("llm");
+  await expect(page.locator("#output-panel")).toBeVisible();
+  await expect(page.locator("#host-names-field")).toBeVisible();
+  await expect(page.locator("#host-names")).toBeDisabled();
+
+  await page.locator("#target-language").selectOption("it");
+
+  await mode.selectOption("respond");
+  const hosts = page.locator("#host-names");
+  await expect(hosts).toBeEnabled();
+  await expect(page.locator("#target-language")).toBeEnabled();
+  await hosts.fill("Ana, Diego");
+
+  await mode.selectOption("notes");
+  await expect(page.locator("#target-language-field")).toBeHidden();
+  await expect(page.locator("#host-names-field")).toBeHidden();
+  await expect(page.locator("#processor-field")).toBeHidden();
+  await expect(page.locator("#output-panel")).toBeHidden();
+
+  await page.waitForFunction(() =>
+    window.__tauriTest.calls.some((call) => call.command === "save_runtime_settings"),
+  );
+  const save = await page.evaluate(() => {
+    const saves = window.__tauriTest.calls.filter(
+      (call) => call.command === "save_runtime_settings",
+    );
+    return saves[saves.length - 1];
+  });
+  expect(save.args.config.mode).toEqual({ kind: "notes" });
+  expect(save.args.config.target_language).toBe("it");
+  expect(save.args.config.processor_provider).toBe("llm");
+
+  await page.locator("#start-button").click();
+  const start = await findCall(page, "start_live_transcription");
+  expect(start.args.config.mode).toEqual({ kind: "notes" });
+  expect(start.args.config.target_language).toBe("it");
+  expect(start.args.config.source_language).toBe("en");
+  expect(start.args.config.processor_provider).toBe("llm");
+
+  await page.evaluate(() =>
+    window.emitAppEvent({ kind: "status", status: "stopped", phase: "idle" }),
+  );
+  await expect(mode).toBeEnabled();
+  await mode.selectOption("translate");
+  await expect(page.locator("#target-language")).toBeEnabled();
+  await expect(page.locator("#target-language")).toHaveValue("it");
+  await expect(page.locator("#processor-select")).toBeEnabled();
+  await expect(page.locator("#processor-select")).toHaveValue("llm");
+  await mode.selectOption("respond");
+  await expect(hosts).toBeEnabled();
+  await expect(hosts).toHaveValue("Ana, Diego");
+});
+
+test("notes mode with both source hides the processor and Start sends both", async ({
+  page,
+}) => {
+  await installFakeBridge(page, {
+    ...DEFAULT_CONFIG,
+    mode: { kind: "notes" },
+    audio_source: "both",
+    input_device: "coreaudio:builtin",
+  });
+  await page.goto("/");
+  await waitForSettingsReady(page);
+
+  await expect(page.locator("#mode-select")).toHaveValue("notes");
+  await expect(page.locator("#audio-source")).toHaveValue("both");
+  await expect(page.locator("#processor-field")).toBeHidden();
+  await expect(page.locator("#output-panel")).toBeHidden();
+  await expect(page.locator("#input-device-label")).toHaveText("Microphone");
+  await expect(page.locator("#audio-source")).toBeEnabled();
+
+  await page.locator("#source-language").selectOption("fr");
+  await page.waitForFunction(() =>
+    window.__tauriTest.calls.some((call) => call.command === "save_runtime_settings"),
+  );
+  const save = await findCall(page, "save_runtime_settings");
+  expect(save.args.config.mode).toEqual({ kind: "notes" });
+  expect(save.args.config.audio_source).toBe("both");
+  expect(save.args.config.input_device).toBe("coreaudio:builtin");
+
+  await page.locator("#start-button").click();
+  const start = await findCall(page, "start_live_transcription");
+  expect(start.args.config.mode).toEqual({ kind: "notes" });
+  expect(start.args.config.audio_source).toBe("both");
+  expect(start.args.config.input_device).toBe("coreaudio:builtin");
+});
+
 test("utterance events fill the transcript, output and speech lines", async ({ page }) => {
   await openShell(page);
   await page.locator("#start-button").click();
@@ -662,9 +782,13 @@ test("a worker failure unlocks the panel once error is followed by stopped", asy
   await expect(page.locator("#start-button")).toBeEnabled();
   await expect(page.locator("#stop-button")).toBeDisabled();
   // Every settings field unlocks with Start, endpointing included.
-  for (const selector of ["#chunk-duration-ms", "#hangover-ms", "#min-speech-ms", "#max-utterance-ms", "#mode-select", "#host-names", "#audio-source"]) {
+  // Host names stay off: this session is translate, and Stop must not
+  // turn a respond-only field back on. The source select unlocks with
+  // the rest of the panel.
+  for (const selector of ["#chunk-duration-ms", "#hangover-ms", "#min-speech-ms", "#max-utterance-ms", "#mode-select", "#audio-source"]) {
     await expect(page.locator(selector)).toBeEnabled();
   }
+  await expect(page.locator("#host-names")).toBeDisabled();
   // The failure stays readable after the session ends.
   await expect(page.locator("#live-error")).toHaveText(failure);
 });
@@ -982,5 +1106,35 @@ test("a persisted local-whisper provider is what the selector and Start send", a
   await page.locator("#start-button").click();
   const start = await findCall(page, "start_live_transcription");
   expect(start.args.config.transcription_provider).toBe("local-whisper");
+});
+
+// Start builds `mode` in `buildAppMode`. Save has to send that same object:
+// a missing `mode` deserializes as translate, and the host names live inside
+// it, so the next launch drops both.
+test("a respond-mode choice survives the settings save", async ({ page }) => {
+  await openShell(page);
+  await waitForSettingsReady(page);
+
+  await page.locator("#mode-select").selectOption("respond");
+  await page.locator("#host-names").fill("Ana, Diego");
+  await page.locator("#host-names").blur();
+  await page.locator("#target-language").selectOption("it");
+  await page.waitForFunction(() =>
+    window.__tauriTest.calls.some((call) => call.command === "save_runtime_settings"),
+  );
+
+  const saves = await page.evaluate(() =>
+    window.__tauriTest.calls.filter((call) => call.command === "save_runtime_settings"),
+  );
+  const last = saves[saves.length - 1];
+  expect(last.args.config.mode).toEqual({
+    kind: "respond",
+    policy: {
+      host_names: ["Ana", "Diego"],
+      answer_questions_only: true,
+      require_name: true,
+      allow_commitments: false,
+    },
+  });
 });
 

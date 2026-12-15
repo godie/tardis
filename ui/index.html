@@ -6,7 +6,7 @@
     <title>TARDIS v1</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
-  <body>
+  <body data-mode="translate">
     <main class="shell">
       <section class="hero">
         <p class="eyebrow">Prototype Shell</p>
@@ -48,7 +48,7 @@
             </select>
           </label>
 
-          <label class="provider-field-inline">
+          <label class="provider-field-inline" id="processor-field">
             <span>Processor</span>
             <select id="processor-select">
               <option value="mock" selected>mock (offline)</option>
@@ -61,6 +61,7 @@
             <select id="mode-select">
               <option value="translate" selected>translate</option>
               <option value="respond">respond</option>
+              <option value="notes">notes</option>
             </select>
           </label>
 
@@ -95,7 +96,7 @@
           </select>
         </label>
 
-        <label class="language-field">
+        <label class="language-field" id="target-language-field">
           <span>Target language</span>
           <select id="target-language">
             <option value="es" selected>Spanish</option>
@@ -143,7 +144,7 @@
           <ol id="transcript-content" class="history-list" aria-live="polite"></ol>
         </article>
 
-        <article class="panel panel-accent">
+        <article class="panel panel-accent" id="output-panel">
           <div class="panel-header">
             <p class="panel-kicker">Translation</p>
             <h2>Rendered output</h2>
