@@ -27,6 +27,8 @@
 // Module declarations now live in `src/lib.rs` so this binary and
 // the `tardis-ui-shell` desktop crate (`src-tauri`) share the same
 // audio + transcription + translation surface through one library.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use std::time::{Duration, Instant};
@@ -678,11 +680,24 @@ fn run_live_local_transcribe() -> Result<()> {
         )
         .map(|_| ());
     }
+    // SIGINT is not the Tauri stop flag. Without a handler the process
+    // dies inside the capture sleep, so the runner never emits
+    // `[status] stopped` or flushes the open utterance. The first
+    // Ctrl-C requests that shutdown; a second one still kills the
+    // process if a provider call is stuck.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_handler = Arc::clone(&stop);
+    ctrlc::set_handler(move || {
+        if stop_for_handler.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    })
+    .context("install the Ctrl-C handler for the live session")?;
     transcription::live_local::run_live_local_transcription_with_config_and_events(
         config,
         std::path::Path::new(config::LIVE_CHUNKS_DIR),
         Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
-        None,
+        Some(stop),
         print_live_event,
     )
 }
