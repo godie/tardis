@@ -46,7 +46,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
@@ -261,6 +261,57 @@ fn notes_wav_duration_ms(path: &Path) -> Result<u64> {
     Ok(u64::from(reader.duration()) * 1_000 / u64::from(spec.sample_rate))
 }
 
+/// A notes session keeps its WAVs. Each session gets its own directory
+/// under `parent`, so the next run cannot overwrite `live_utterance_001.wav`
+/// or leave a longer previous run mixed in with the new files.
+fn notes_session_dir(parent: &Path) -> Result<PathBuf> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for suffix in 1..10_000 {
+        let name = if suffix == 1 {
+            format!("session-{millis}")
+        } else {
+            format!("session-{millis}-{suffix}")
+        };
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                private_fs::create_private_dir(&path).with_context(|| {
+                    format!("prepare private notes session dir {}", path.display())
+                })?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("create notes session dir {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "could not create a notes session directory under {}",
+        parent.display()
+    )
+}
+
+/// Stop flag to hand a provider.
+///
+/// Notes that is already stopped transcribes without the flag, so a
+/// flush of a kept utterance still returns text. Translate and respond,
+/// and a notes request that is still running, keep the flag so an
+/// in-flight call can be cancelled.
+fn transcribe_stop<'a>(
+    should_stop: Option<&'a LiveStop<'a>>,
+    transcript_only: bool,
+) -> Option<&'a LiveStop<'a>> {
+    match should_stop {
+        Some(stop) if transcript_only && LiveStop::requested(stop) => None,
+        other => other,
+    }
+}
+
 /// Whether this capture tick should leave the loop.
 ///
 /// A stop flag and a finite window are both real exits. The flag used
@@ -415,7 +466,18 @@ where
         };
     }
 
-    let mut notes = open_notes_session(&config, output_dir)?;
+    // WAV sessions live under the caller's chunk directory. The notes
+    // markdown stays in the sibling `notes` directory, computed from
+    // that same parent, so `session-<millis>/` never lands on the
+    // notes file.
+    let chunk_dir = output_dir;
+    let notes_session = if process_mode.is_none() {
+        Some(notes_session_dir(chunk_dir)?)
+    } else {
+        None
+    };
+    let output_dir = notes_session.as_deref().unwrap_or(chunk_dir);
+    let mut notes = open_notes_session(&config, chunk_dir)?;
 
     // `None` in the config means "whatever the OS calls default"; a name that
     // no longer exists falls back to the default inside `MicInput`. A system
@@ -905,10 +967,17 @@ where
         speaker: Option<&mut Speaker<'_>>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
-        let result = self.provider.transcribe(&wav_path_str, self.should_stop);
-        // Stop may race with a reply already in the pipe. Do not start
-        // downstream work or report a provider error for a discarded turn.
-        if self.should_stop.is_some_and(LiveStop::requested) {
+        // A notes flush runs after Stop is already set. Passing that flag
+        // makes the provider return Ok(None), so the WAV is saved and the
+        // transcript is dropped. Transcribe that kept note without the
+        // flag. An in-flight notes request still receives the flag, so
+        // Ctrl-C during the HTTP call can cancel it.
+        let cancel = transcribe_stop(self.should_stop, self.transcript_only);
+        let result = self.provider.transcribe(&wav_path_str, cancel);
+        // Stop may race with a reply already in the pipe. Translate and
+        // respond drop that turn so shutdown does not start another model
+        // request. Notes keeps a transcript it already has.
+        if !self.transcript_only && self.should_stop.is_some_and(LiveStop::requested) {
             return false;
         }
         match result {
@@ -1191,9 +1260,11 @@ where
             Err(err) if should_stop.is_some_and(LiveStop::requested) => {
                 let _ = err;
             }
-            Err(err) => on_event(build_error_event(format!(
-                "[utterance {index}] transcription error: {err}"
-            ))),
+            Err(err) => {
+                let message = format!("[utterance {index}] transcription error: {err}");
+                on_event(build_error_event(message.clone()));
+                return Err(err.context(message));
+            }
         }
         if should_stop.is_some_and(LiveStop::requested) {
             break;
@@ -1442,10 +1513,14 @@ where
     thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             while let Ok(job) = job_rx.recv() {
-                let text = match provider.transcribe(&job.wav_path.to_string_lossy(), should_stop) {
+                // A notes flush enqueues both sides after Stop is set.
+                // Passing the raised flag would drop You and Remote.
+                // An in-flight request still receives the flag.
+                let cancel = transcribe_stop(should_stop, process_mode.is_none());
+                let text = match provider.transcribe(&job.wav_path.to_string_lossy(), cancel) {
                     Ok(None) => continue,
                     Ok(Some(text)) => Ok(text),
-                    Err(_) if should_stop.is_some_and(LiveStop::requested) => continue,
+                    Err(_) if cancel.is_some_and(LiveStop::requested) => continue,
                     Err(err) => Err(err.to_string()),
                 };
                 let reply = TranscriptReply {
@@ -2630,9 +2705,17 @@ mod tests {
         let dir = fresh_dir("ctrlc");
         let provider = MockLocalProvider::new();
         let events = std::sync::Mutex::new(Vec::new());
+        // The flag is already raised, the way Ctrl-C leaves it before the
+        // flush. Passing it through would cancel the transcription of the
+        // note this shutdown just decided to keep.
+        let stop = AtomicBool::new(true);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
         let stages = UtteranceStages {
             provider: &provider,
-            should_stop: None,
+            should_stop: Some(&live_stop),
             provider_name: "mock-local",
             processor: None,
             process_mode: None,
@@ -2692,6 +2775,112 @@ mod tests {
         assert!(
             std::fs::metadata(&wav).expect("wav metadata").len() > 0,
             "the kept chunk must not be empty"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_sessions_do_not_share_a_wav_directory() {
+        let parent = fresh_dir("sessions");
+        let first = notes_session_dir(&parent).expect("first session");
+        let marker = first.join("live_utterance_001.wav");
+        std::fs::write(&marker, b"kept").expect("marker");
+        let second = notes_session_dir(&parent).expect("second session");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&marker).expect("marker still there"), b"kept");
+        assert!(!second.join("live_utterance_001.wav").exists());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn stop_flush_transcribes_you_and_remote() {
+        let stop = AtomicBool::new(true);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
+        let provider = MockLocalProvider::new();
+        assert!(transcribe_stop(Some(&live_stop), true).is_none());
+        for (source, who) in [
+            (AudioSource::Mic, TranscriptSpeaker::You),
+            (AudioSource::System, TranscriptSpeaker::Remote),
+        ] {
+            let text = provider
+                .transcribe("side.wav", transcribe_stop(Some(&live_stop), true))
+                .expect("a notes flush transcribes")
+                .expect("the kept side has a transcript");
+            let event = build_transcript_event(1, text, "mock-local".into(), true, 1_000, source);
+            let AppEvent::Transcript(transcript) = event else {
+                panic!("expected a transcript");
+            };
+            assert_eq!(transcript.speaker, who);
+        }
+    }
+
+    #[test]
+    fn wav_session_dir_is_not_the_notes_file_dir() {
+        let parent = fresh_dir("layout");
+        let chunks = parent.join("live_chunks");
+        std::fs::create_dir(&chunks).expect("chunks");
+        let session = notes_session_dir(&chunks).expect("session dir");
+        let notes = notes_dir_beside(&chunks);
+        assert!(session.starts_with(&chunks));
+        assert_ne!(session, notes);
+        assert!(!session.starts_with(&notes));
+        assert!(
+            session
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("session-"))
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn notes_file_provider_failure_returns_an_error() {
+        struct FailingProvider;
+        impl crate::transcription::LocalTranscriptionProvider for FailingProvider {
+            fn name(&self) -> &'static str {
+                "local-whisper"
+            }
+            fn transcribe(
+                &self,
+                _file_path: &str,
+                _stop: Option<&LiveStop<'_>>,
+            ) -> Result<Option<String>> {
+                anyhow::bail!("connection refused")
+            }
+        }
+
+        let dir = fresh_dir("file-fail");
+        let wav = write_one_second_wav(&dir);
+        let events = std::sync::Mutex::new(Vec::new());
+        let err = run_notes_file_with(
+            &notes_config(),
+            &dir,
+            &[(&wav, AudioSource::Mic)],
+            &FailingProvider,
+            None,
+            |event| {
+                events.lock().expect("events").push(event);
+            },
+        )
+        .expect_err("a provider failure must fail the one-shot command");
+        assert!(
+            err.to_string().contains("connection refused"),
+            "the command error must name the provider failure, got: {err}"
+        );
+        let events = events.lock().expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::Error(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped))),
+            "a failed file run must not look like a clean stop"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

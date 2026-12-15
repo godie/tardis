@@ -112,6 +112,7 @@ Both commands open the **TARDIS v1** window. Pick a provider, click **Start List
 | `cargo run -- say-text "<text>"` | One TTS round-trip with no microphone, session or LLM: the same `LocalHttpSynthesizer` + `CpalPlayer` the live loop uses, one request, the sentence out of the speakers. Needs the Piper container up (`docker compose -f docker/piper/docker-compose.yml up -d`) and an output device. | Yes |
 | `cargo run -- llm-translate-text "<text>"` | One LLM round-trip with no microphone, TTS or capture: the same translate prompt the live loop uses, one request, the rendered line on stdout. Use it to check `TARDIS_LLM_API_KEY`, base URL and model before wiring live capture. | Yes |
 | `cargo run -- app-mock-flow` | Sync smoke test of the `app` orchestration layer: `start_listening_mock` &rarr; `run_mock_text_flow("mock transcript: speech detected")` &rarr; `run_mock_text_flow("")` (silent-skip demo) &rarr; `stop_listening`. Prints every emitted event and the final state. No microphone, no Docker, no fs. | Yes |
+| `cargo run -- session-export-demo` | Run a mock session, fold every event into a `TranscriptSession`, and export it once at close as `session_demo.json` + `session_demo.txt` under the per-user data directory (`$XDG_DATA_HOME/tardis/sessions` or `~/.local/share/tardis/sessions` on Linux, `~/Library/Application Support/tardis/sessions` on macOS, `%APPDATA%\tardis\sessions` on Windows; owner-only on Unix). Prints both paths and reads the JSON back to confirm it deserializes. Never writes into the repo working directory. No microphone, no Docker. | Yes |
 | `cargo run -- settings-default` | Print the default `AppRuntimeConfig` as pretty JSON. Mirrors the file the Tauri shell writes on first save, so it can be piped into a fresh `runtime.json`. No FS writes, no microphone, no Docker. | Yes |
 | `cargo run -- settings-validate <path>` | Load + validate a settings JSON file at `<path>`. Prints the resolved values and exits `0` on success. A missing file, bad JSON, a validation failure, or another I/O error exits `1` and prints the `SettingsStoreError`. `load_runtime_settings` still returns the default config when the app's settings file is absent. | Yes |
 
@@ -190,7 +191,7 @@ the same way and never reaches the processor.
 | --- | --- | --- |
 | `translate` (default) | Renders every speech segment in the target language. | n/a — it never decides, it restates. |
 | `respond` | Answers as the host. Only the named host's questions get an answer; everything else stays silent. Answers stay on screen: v1 has no host-approval step, so none is synthesized. | Two independent lexical layers: the classifier (`processor::decision`) and the reply guard (`processor::guard`). A commitment-shaped request (dates, money, "can you … by …") is surfaced as a suggestion; a generated reply carrying a date, an acceptance word or an amount is blocked with that reason. Everything else is blocked as `approval-required`, because no surface can approve a reply yet. Every block still appears in the UI. `allow_commitments` is refused by validation in v1: a product promise, not a TODO. |
-| `notes` | Transcribes every speech segment and stops. No processor, no synthesizer, no playback. Ctrl-C ends the live session with `[status] stopped` and leaves the captured WAVs in `output/live_chunks`. `--file <wav>` runs one 16 kHz mono 16-bit WAV without a microphone; any other rate or channel count is an error. | n/a — it does not generate a reply. |
+| `notes` | Transcribes every speech segment and stops. No processor, no synthesizer, no playback. Ctrl-C ends the live session with `[status] stopped` and leaves the captured WAVs in a new directory under `output/live_chunks`. `--file <wav>` runs one 16 kHz mono 16-bit WAV without a microphone; any other rate or channel count is an error. | n/a — it does not generate a reply. |
 
 ```bash
 cargo run -- live-local-transcribe --mode notes --provider mock-local --file path/to/clip.wav
@@ -285,7 +286,7 @@ What it does not do yet:
 
 - System-audio capture is **macOS-only** in this release: `--source system` and `--source both` need a BlackHole loopback input, while Linux and Windows return a not-supported error. Setup, the distinct playback device rule, and the future Linux/Windows backends are in [docs/system-audio.md](docs/system-audio.md). `--mode notes --source both --file <mic.wav> --remote-file <system.wav>` writes both sides without a device.
 - Streaming/partial transcripts
-- History **import/export beyond the app-data `history.jsonl`**: no CSV, no re-loading a past session into the window, no configurable path
+- History **import and in-app export**: the Tauri shell writes `history.jsonl` but has no Export buttons, CSV, session reloading, or configurable path. `cargo run -- session-export-demo` writes mock session JSON and text under the per-user data directory.
 - Recording / permission UX before any release candidate
 
 More detail lives in [docs/tauri-ui-shell.md](docs/tauri-ui-shell.md).

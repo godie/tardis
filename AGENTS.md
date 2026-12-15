@@ -149,7 +149,10 @@ These take a path from the caller and touch the filesystem:
 
 `history` only formats JSONL records. The Tauri crate owns that file.
 
-Anything else in `app/` that reaches for the filesystem is a bug.
+Anything else in `app/` that reaches for the filesystem is a bug. The
+file-bound session export writer lives at the crate root
+(`src/session_store.rs`), beside `config.rs`, and takes both the session and
+the export directory from its caller.
 
 ## Two transcription abstractions, not interchangeable
 
