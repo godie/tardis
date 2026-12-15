@@ -218,6 +218,29 @@ test("a persisted system source survives save and start", async ({ page }) => {
   expect(start.args.config.audio_source).toBe("system");
 });
 
+const RESPOND_MODE = {
+  kind: "respond",
+  policy: {
+    host_names: ["Ana"],
+    answer_questions_only: true,
+    require_name: true,
+    allow_commitments: false,
+  },
+};
+
+test("a persisted respond mode restores the controls and Start sends it", async ({ page }) => {
+  await installFakeBridge(page, { ...DEFAULT_CONFIG, mode: RESPOND_MODE });
+  await page.goto("/");
+  await waitForSettingsReady(page);
+
+  await expect(page.locator("#mode-select")).toHaveValue("respond");
+  await expect(page.locator("#host-names")).toHaveValue("Ana");
+
+  await page.locator("#start-button").click();
+  const start = await findCall(page, "start_live_transcription");
+  expect(start.args.config.mode).toEqual(RESPOND_MODE);
+});
+
 test("a persisted both source is shown, saved, and sent on start", async ({ page }) => {
   await installFakeBridge(page, {
     ...DEFAULT_CONFIG,
