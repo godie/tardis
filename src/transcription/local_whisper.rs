@@ -214,24 +214,7 @@ impl LocalWhisperClient {
             .timeout(timeout)
             .multipart(form)
             .send()
-            .map_err(|err| {
-                if err.is_timeout() {
-                    request_timeout_error(url, "did not answer", timeout, audio_ms)
-                } else if err.is_connect() {
-                    // Docker is only the likely cause when the connection
-                    // itself failed. DNS, TLS and multipart errors get the
-                    // operation context without that guess.
-                    anyhow::Error::new(err).context(format!(
-                        "sending POST request to local faster-whisper server at {} \
-                     — is the Docker container running? \
-                     (try: docker compose -f docker/faster-whisper/docker-compose.yml up)",
-                        url
-                    ))
-                } else {
-                    anyhow::Error::new(err)
-                        .context(format!("sending POST request to local server at {url}"))
-                }
-            })?;
+            .map_err(|err| whisper_request_error(err, url, timeout, audio_ms))?;
 
         let status = response.status();
         let body = read_capped_body(response, MAX_RESPONSE_BYTES);
@@ -270,6 +253,25 @@ impl LocalWhisperClient {
         })?;
 
         serde_json::from_slice(&body).with_context(|| format!("parsing JSON response from {}", url))
+    }
+}
+
+fn whisper_request_error(
+    err: reqwest::Error,
+    url: &str,
+    timeout: Duration,
+    audio_ms: u64,
+) -> anyhow::Error {
+    if err.is_timeout() {
+        request_timeout_error(url, "did not answer", timeout, audio_ms)
+    } else if err.is_connect() {
+        anyhow::Error::new(err).context(format!(
+            "sending POST request to local faster-whisper server at {url} \
+             — is the Docker container running? \
+             (try: docker compose -f docker/faster-whisper/docker-compose.yml up)"
+        ))
+    } else {
+        anyhow::Error::new(err).context(format!("sending POST request to local server at {url}"))
     }
 }
 
@@ -597,27 +599,49 @@ mod tests {
         server.join().expect("server thread");
     }
 
+    fn refused_address() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        listener.local_addr().expect("listener address")
+    }
+
     #[test]
     fn connection_refused_keeps_the_docker_hint() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
-        let address = listener.local_addr().expect("listener address");
-        drop(listener);
-        let path = stub_upload_file("refused");
-        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None).unwrap();
-
-        let err = client
-            .post_multipart(
-                &build_transcription_url(&client.base_url),
-                &path,
-                Duration::from_secs(2),
-                1_000,
-            )
+        let url = build_transcription_url(&format!("http://{}", refused_address()));
+        let timeout = Duration::from_secs(2);
+        // A buffered request has no upload channel that can mask the connect error.
+        let err = reqwest::blocking::Client::new()
+            .post(&url)
+            .timeout(timeout)
+            .send()
             .expect_err("a refused connection must produce an error");
-        let _ = std::fs::remove_file(&path);
+        assert!(err.is_connect(), "expected a connection error: {err:?}");
+        let err = whisper_request_error(err, &url, timeout, 1_000);
 
         assert!(
             err.to_string().contains("Docker container running"),
             "connect failures should keep the Docker hint, got: {err}"
+        );
+    }
+
+    #[test]
+    fn refused_multipart_upload_reports_the_post_and_url() {
+        let address = refused_address();
+        let path = stub_wav_path("refused_upload");
+        write_test_wav(&path, 512_000);
+        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None).unwrap();
+        let url = build_transcription_url(&client.base_url);
+        let result = client.post_multipart(&url, &path, Duration::from_secs(2), 64_000);
+        std::fs::remove_file(&path).expect("remove upload fixture");
+
+        // Reqwest can report a closed upload channel instead of the TCP refusal.
+        let err = result.expect_err("a refused upload must produce an error");
+        let message = err.to_string();
+        assert!(message.starts_with("sending POST request"), "{err:#}");
+        assert!(message.contains(&url), "{err:#}");
+        let cause = err.downcast_ref::<reqwest::Error>().expect("reqwest cause");
+        assert_eq!(
+            message.contains("Docker container running"),
+            cause.is_connect()
         );
     }
 
