@@ -105,7 +105,6 @@ fn wav_duration_ms(path: &Path) -> Result<u64> {
 /// [`LocalWhisperClient::new`] is the recommended entry point and
 /// matches the field-for-field parameters of
 /// [`crate::config::LOCAL_WHISPER_*`].
-#[derive(Clone)]
 pub struct LocalWhisperClient {
     /// Base URL of the local server, e.g. `http://localhost:8000`.
     /// Must **not** include the `/v1/audio/transcriptions` suffix;
@@ -287,44 +286,20 @@ impl crate::transcription::LocalTranscriptionProvider for LocalWhisperClient {
         "local-whisper (faster-whisper Docker HTTP, OpenAI-compatible)"
     }
 
-    fn transcribe(&self, file_path: &str) -> Result<String> {
-        // Trait method delegates to the inherent public method so the
-        // concrete spec-mandated name (`transcribe_wav_file`) remains
-        // the canonical call-site contract; the trait only adds
-        // interchangeability for future providers.
-        self.transcribe_wav_file(file_path)
-    }
-
-    fn transcribe_until(
+    fn transcribe(
         &self,
         file_path: &str,
-        stop: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<String> {
-        let Some(stop) = stop else {
-            return self.transcribe_wav_file(file_path);
-        };
-        // `send()` blocks until the server answers or the audio-derived
-        // timeout fires. The stop flag is polled on this thread; the
-        // request itself runs beside it so a Ctrl-C does not wait out
-        // that deadline. The worker is not joined: once we return, the
-        // process is on its way out and the socket dies with it.
-        let client = self.clone();
-        let path = file_path.to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(client.transcribe_wav_file(&path));
-        });
-        loop {
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                anyhow::bail!("transcription stopped");
+        stop: Option<&super::LiveStop<'_>>,
+    ) -> Result<Option<String>> {
+        // Live Stop kills the worker process, which closes the HTTP
+        // connection. File transcription passes None and keeps the
+        // audio-derived deadline in this process. The worker calls
+        // `transcribe_wav_file`, so this arm does not recurse.
+        match stop {
+            Some(stop) => {
+                super::whisper_worker::transcribe(stop.worker_exe, self, file_path, stop.signal)
             }
-            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(result) => return result,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    anyhow::bail!("transcription ended without a result");
-                }
-            }
+            None => self.transcribe_wav_file(file_path).map(Some),
         }
     }
 }

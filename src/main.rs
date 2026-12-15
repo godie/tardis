@@ -53,6 +53,9 @@ use anyhow::{Context, Result, anyhow};
 use cpal::traits::StreamTrait;
 
 fn main() -> Result<()> {
+    if let Some(result) = transcription::whisper_worker::maybe_run() {
+        return result;
+    }
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         None | Some("devices") => run_devices(),
@@ -228,16 +231,18 @@ fn run_settings_default() -> Result<()> {
 /// - `0` — file loaded and validated successfully. The
 ///   resolved values are printed so the operator can confirm
 ///   which provider / language pair the file pins.
-/// - `1` — any error (invalid JSON, validation failure, FS
-///   I/O other than "file not found"). The original
+/// - `1` — the path is missing, or the file failed to parse,
+///   failed validation, or hit another I/O error. The original
 ///   `SettingsStoreError` is preserved in the error output so
-///   the operator can tell parse errors from out-of-bounds
-///   threshold errors without re-running the command.
+///   the operator can tell a missing file from a parse error
+///   or an out-of-bounds threshold without re-running the
+///   command.
 ///
-/// Mirrors the validation the Tauri shell's
-/// `load_runtime_settings` command runs, so a config that
-/// passes here will also be accepted by the UI on next
-/// launch.
+/// A file that passes here is one the Tauri shell's
+/// `load_runtime_settings` command will accept on next launch.
+/// That command still returns the default config when its own
+/// settings file is absent. This command reports a missing path
+/// as an error.
 fn run_settings_validate() -> Result<()> {
     let path = std::env::args().nth(2).ok_or_else(|| {
         anyhow!(
@@ -246,7 +251,7 @@ fn run_settings_validate() -> Result<()> {
         )
     })?;
     let path_buf = std::path::PathBuf::from(&path);
-    match settings_store::load_from_path_or_default(&path_buf) {
+    match settings_store::load_from_path(&path_buf) {
         Ok(cfg) => {
             println!("valid: {path}");
             println!("transcription_provider: {}", cfg.transcription_provider);
@@ -634,11 +639,17 @@ fn run_live_local_transcribe() -> Result<()> {
     // used to return before this was installed, so Ctrl-C during
     // `--provider local-whisper` killed the process before `[status] stopped`.
     let stop = install_ctrl_c_stop()?;
+    let worker_exe = std::env::current_exe()
+        .context("locate this executable so Stop can cancel a Whisper request")?;
+    let live_stop = transcription::LiveStop {
+        signal: &stop,
+        worker_exe: &worker_exe,
+    };
     if let Some(path) = wav_file {
         return transcription::live_local::run_notes_file_with_stop(
             &config,
             std::path::Path::new(&path),
-            Some(stop),
+            Some(&live_stop),
             print_live_event,
         );
     }
@@ -646,7 +657,7 @@ fn run_live_local_transcribe() -> Result<()> {
         config,
         std::path::Path::new(config::LIVE_CHUNKS_DIR),
         Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
-        Some(stop),
+        Some(live_stop),
         print_live_event,
     )
 }
@@ -803,12 +814,13 @@ fn run_local_transcribe_file() -> Result<()> {
     println!("provider: {}", provider.name());
     println!("transcribing...\n");
 
-    match provider.transcribe(&path) {
-        Ok(text) => {
+    match provider.transcribe(&path, None) {
+        Ok(Some(text)) => {
             println!("transcript:");
             println!("{}", text);
             Ok(())
         }
+        Ok(None) => Err(anyhow!("transcription cancelled without a stop signal")),
         Err(e) => Err(e),
     }
 }
