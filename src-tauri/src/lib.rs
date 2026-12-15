@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager};
 use tardis::app::session_phase::{IllegalTransition, SessionInput, SessionPhase};
+use tardis::transcription::LiveStop;
 
 const SESSION_ALREADY_RUNNING_ERR: &str =
     "A live transcription session is already running. Stop it first.";
@@ -60,15 +61,14 @@ impl MockAppState {
 /// exit (success, error, or panic) without needing to round-trip
 /// through the command handler.
 ///
-/// **Lock order:** `phase` is always acquired before `stop_signal` when
-/// both are held. [`LiveSessionState::accept_stop`] holds `phase` while it
-/// reads and clears `stop_signal`, so the take and the phase transition
-/// cannot be split by a worker exit and a new Start.
-/// [`LiveSessionState::reset_session`] releases `phase` before it locks
-/// `stop_signal`, and the other stop-signal helpers hold `stop_signal`
-/// alone. No path takes `stop_signal` and then waits for `phase`, so a
-/// concurrent `stop_live_transcription` cannot deadlock with the
-/// worker-thread cleanup.
+/// **Lock order:** every path that touches both fields takes `phase` before
+/// `stop_signal`. [`LiveSessionState::accept_stop`] holds `phase` while it
+/// reads and clears the signal, so a worker exit and a new Start cannot
+/// split the take from the transition. [`LiveSessionState::reset_session`]
+/// drops `phase` before it takes the signal, and the other stop-signal
+/// helpers hold `stop_signal` alone. Nothing takes `stop_signal` and then
+/// waits for `phase`, so cleanup and `stop_live_transcription` cannot
+/// deadlock.
 ///
 /// Field-level rationale:
 /// - `stop_signal: Mutex<Option<Arc<AtomicBool>>>` — the worker
@@ -230,6 +230,49 @@ impl Drop for SessionCleanupGuard {
     }
 }
 
+/// Restrict a history file written by a release that stored it at
+/// `output/history.jsonl` relative to the working directory.
+///
+/// The old location was never recorded, so this can only find the file when
+/// the shell starts from the same directory as the old release did. The
+/// content is never moved or deleted; only its mode changes. A symlink or a
+/// non-regular file is left alone, because the target may not be ours.
+fn restrict_legacy_history(working_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let path = working_dir.join("output").join("history.jsonl");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Ok(None);
+    }
+    tardis::private_fs::restrict_private_file(&path)?;
+    Ok(Some(path))
+}
+
+/// Where the desktop shell writes the artefacts a live session produces.
+///
+/// Both paths sit under the OS per-user app-data directory Tauri resolves
+/// from the bundle identifier, so a packaged app never depends on its
+/// working directory. The CLI keeps its relative `output/...` paths: a
+/// developer checkout is writable by definition. The history writer keeps
+/// the directory `0700`, and the runner creates `live_chunks` the same way,
+/// so the history and the WAVs stay owner-only.
+#[derive(Debug)]
+pub(crate) struct SessionPaths {
+    pub(crate) live_chunks_dir: PathBuf,
+    pub(crate) history_path: PathBuf,
+}
+
+/// Resolve one live session's writable paths from the app-data directory.
+pub(crate) fn session_paths(app_data_dir: &Path) -> SessionPaths {
+    SessionPaths {
+        live_chunks_dir: app_data_dir.join("live_chunks"),
+        history_path: app_data_dir.join("history.jsonl"),
+    }
+}
+
 /// Persist one backend event, keep the session phase in step, then emit it
 /// to the frontend.
 ///
@@ -241,14 +284,18 @@ impl Drop for SessionCleanupGuard {
 /// from starting a new worker before the old one has exited. Infallible on
 /// purpose: [`append_history`] reports its own failures and must not swallow
 /// the event, and an emit failure on the worker thread has no recovery path.
+///
+/// `history_path` comes from [`session_paths`] and never points inside the
+/// working directory: a packaged app can start anywhere.
 fn emit_app_event(
     app: &tauri::AppHandle,
     session: &LiveSessionState,
+    history_path: &Path,
     event: &tardis::app::events::AppEvent,
 ) {
     use tardis::app::events::AppEvent;
 
-    append_history(event, Path::new(tardis::config::HISTORY_PATH));
+    append_history(event, history_path);
     if let AppEvent::StatusChanged(status) = event
         && status_updates_phase(*status)
     {
@@ -322,6 +369,15 @@ fn worker_exit_events(error: Option<String>) -> Vec<tardis::app::events::AppEven
 /// **Validation order:** the provider name is validated **before**
 /// any state mutation, so an unknown provider does **not** take the
 /// session slot and strand the app in an unrecoverable state.
+///
+/// **File paths:** per-utterance WAVs and the session history are written
+/// under the OS per-user app-data directory, resolved before the slot is
+/// taken (see [`session_paths`]). A packaged app launched from a read-only
+/// or unrelated working directory therefore never fails creating them.
+///
+/// **History privacy:** the app-data directory is created `0700` before the
+/// slot is taken, and the history writer keeps the file `0600`, so
+/// transcripts never depend on the working directory or the umask.
 #[tauri::command]
 fn start_live_transcription(
     app: tauri::AppHandle,
@@ -339,6 +395,41 @@ fn start_live_transcription(
     let config =
         tardis::app::config::normalize_runtime_config(config.unwrap_or_default());
     tardis::app::config::validate_runtime_config(&config).map_err(|e| e.to_string())?;
+
+    // 1b. Resolve and lock down the per-user app-data directory before
+    //     taking the slot. A packaged app can run from a read-only or
+    //     unrelated working directory, so nothing the session writes may be
+    //     relative to it, and a session that cannot keep its transcripts
+    //     private must not start listening.
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Could not resolve app data dir: {e}"))?;
+    tardis::private_fs::create_private_dir(&app_data_dir).map_err(|e| {
+        format!(
+            "Could not prepare private app data dir {}: {e}",
+            app_data_dir.display()
+        )
+    })?;
+    let paths = session_paths(&app_data_dir);
+    let worker_exe = std::env::current_exe()
+        .map_err(|e| format!("Could not locate the live transcription worker: {e}"))?;
+
+    // 1c. A history file written by an older release sits at
+    //     `output/history.jsonl` under the directory that run used. The old
+    //     path was never recorded, so this only finds it when the shell
+    //     starts from that same directory. It is tightened in place and
+    //     never moved: losing old records would be worse than leaving them.
+    if let Ok(working_dir) = std::env::current_dir() {
+        match restrict_legacy_history(&working_dir) {
+            Ok(Some(path)) => eprintln!(
+                "history: restricted legacy history file {} to the owner",
+                path.display()
+            ),
+            Ok(None) => {}
+            Err(e) => eprintln!("history: could not restrict legacy history file: {e}"),
+        }
+    }
 
     // 2. Take the session slot. The transition is legal only from
     //    `Idle`, which is what makes a double Start return the
@@ -360,6 +451,9 @@ fn start_live_transcription(
     let session_for_cleanup = Arc::clone(&session);
     let session_for_events = Arc::clone(&session);
     let session_for_exit = Arc::clone(&session);
+    let live_chunks_dir = paths.live_chunks_dir;
+    let history_for_events = paths.history_path.clone();
+    let history_for_exit = paths.history_path;
 
     // We use `Builder::spawn` (rather than `std::thread::spawn`)
     // because `Builder::spawn` returns `io::Result<JoinHandle<T>>`,
@@ -383,9 +477,20 @@ fn start_live_transcription(
 
             let result = tardis::transcription::live_local::run_live_local_transcription_with_config_and_events(
                 config_clone,
+                &live_chunks_dir,
                 None, // None => run until stop signal is set
-                Some(stop_clone),
-                move |event| emit_app_event(&app_clone, &session_for_events, &event),
+                Some(LiveStop {
+                    signal: &stop_clone,
+                    worker_exe: &worker_exe,
+                }),
+                move |event| {
+                    emit_app_event(
+                        &app_clone,
+                        &session_for_events,
+                        &history_for_events,
+                        &event,
+                    )
+                },
             );
 
             // The runner emits `stopped` itself on its success path, so a
@@ -396,7 +501,7 @@ fn start_live_transcription(
                 .err()
                 .map(|e| format!("Live transcription failed: {e}"));
             for event in worker_exit_events(error) {
-                emit_app_event(&app, &session_for_exit, &event);
+                emit_app_event(&app, &session_for_exit, &history_for_exit, &event);
             }
         })
         // Spawn-failure rollback: if thread creation fails the
@@ -428,6 +533,12 @@ fn start_live_transcription(
 /// The take and the [`SessionInput::StopAccepted`] transition are one
 /// [`LiveSessionState::accept_stop`] call, so a stop cannot be split by a
 /// worker exit and a new Start and land on the next session.
+///
+/// **Cancellation semantics:** Stop discards pending audio and terminates
+/// the child handling an in-flight `local-whisper` request. This closes
+/// the client connection without waiting for the transcription deadline;
+/// the server may still finish inference. Processing, synthesis and
+/// playback already in progress are not cancelled by this flag.
 ///
 /// **Keeps the session slot taken.** The worker is still tearing down
 /// CPAL resources when `stop` returns, so the phase moves to
@@ -690,6 +801,11 @@ pub fn normalize_local_transcription_error(error: &str) -> String {
 /// [`tardis::config::LOCAL_WHISPER_*`] constants inside
 /// [`ProviderKind::build`] for `local-whisper`.
 ///
+/// The provider request can run for minutes on a CPU model, so the
+/// command is `async` and runs the blocking client on Tauri's existing
+/// blocking pool. A synchronous command would hold the window's main
+/// thread for the whole request.
+///
 /// This is **file-based only**: no CPAL microphone capture is
 /// started from the UI. The `start_mock_listening` /
 /// `stop_mock_listening` commands remain a separate, mock-only
@@ -700,13 +816,18 @@ pub fn normalize_local_transcription_error(error: &str) -> String {
 /// original error string in parentheses for diagnosing Docker /
 /// format / server issues.
 #[tauri::command]
-fn transcribe_wav_file_local(file_path: String) -> Result<String, String> {
+async fn transcribe_wav_file_local(file_path: String) -> Result<String, String> {
     let valid_path = validate_wav_path_input(&file_path)?;
-    let provider = tardis::transcription::build_provider("local-whisper")
-        .map_err(|e| normalize_local_transcription_error(&e.to_string()))?;
-    provider
-        .transcribe(&valid_path)
-        .map_err(|e| normalize_local_transcription_error(&e.to_string()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let provider = tardis::transcription::build_provider("local-whisper")
+            .map_err(|e| normalize_local_transcription_error(&e.to_string()))?;
+        provider
+            .transcribe(&valid_path, None)
+            .map_err(|e| normalize_local_transcription_error(&e.to_string()))?
+            .ok_or_else(|| "Transcription cancelled.".to_string())
+    })
+    .await
+    .map_err(|e| format!("file transcription task failed: {e}"))?
 }
 
 /// Current wall-clock time as Unix epoch milliseconds.
@@ -724,6 +845,11 @@ fn now_ms() -> u64 {
 /// Append one record to `path`, creating the file (and its directory) on
 /// first use.
 ///
+/// The history holds transcripts and rendered replies, so both the parent
+/// directory and the file are created owner-only (see
+/// [`tardis::private_fs`]). A directory or file left world-readable by an
+/// older release is tightened on the next append.
+///
 /// Two failure modes matter here, because this is the only write that
 /// happens during a live session:
 ///
@@ -737,13 +863,9 @@ fn append_record_to(path: &std::path::Path, line: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        tardis::private_fs::create_private_dir(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
+    let mut file = tardis::private_fs::open_private_append(path)?;
     repair_partial_tail(&mut file)?;
     let start = file.metadata()?.len();
     if let Err(e) = file.write_all(line.as_bytes()) {
@@ -795,6 +917,9 @@ fn repair_partial_tail(file: &mut std::fs::File) -> std::io::Result<()> {
 /// a running session down, so the problem is reported on stderr and the
 /// session continues. Empty text is skipped rather than padded into the
 /// file, and every other event kind is ignored.
+///
+/// `path` is the private per-user history file resolved by [`session_paths`],
+/// never a working-directory relative path.
 fn append_history(event: &tardis::app::events::AppEvent, path: &std::path::Path) {
     use tardis::app::events::AppEvent;
     use tardis::app::history::{format_record, is_recordable, HistoryRecord};
@@ -966,6 +1091,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_paths_live_under_the_app_data_dir() {
+        let base = Path::new("/tmp/tardis-app-data");
+        let paths = session_paths(base);
+        assert_eq!(paths.live_chunks_dir, base.join("live_chunks"));
+        assert_eq!(paths.history_path, base.join("history.jsonl"));
+    }
 
     #[test]
     fn panic_log_sits_next_to_runtime_json() {
@@ -1144,6 +1277,119 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_record_to_creates_owner_only_history() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tardis-history-mode-{}",
+            std::process::id()
+        ));
+        let path = session_paths(&dir).history_path;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        append_record_to(&path, "{\"text\":\"one\"}\n").expect("append");
+
+        let dir_mode = std::fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "history directory must be owner-only");
+        assert_eq!(file_mode, 0o600, "history file must be owner-only");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_history_is_tightened_in_place() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tardis-legacy-history-{}",
+            std::process::id()
+        ));
+        let path = dir.join("output").join("history.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create output");
+        std::fs::write(&path, "{\"text\":\"old\"}\n").expect("seed file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+
+        let restricted = restrict_legacy_history(&dir).expect("restrict");
+
+        assert_eq!(restricted.as_deref(), Some(path.as_path()));
+        let mode = std::fs::metadata(&path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "legacy history must be owner-only");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "{\"text\":\"old\"}\n",
+            "the file is tightened, not moved or truncated"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_legacy_history_is_not_an_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "tardis-legacy-history-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        assert_eq!(
+            restrict_legacy_history(&dir).expect("a missing file is fine"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_history_symlink_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tardis-legacy-history-link-{}",
+            std::process::id()
+        ));
+        let output = dir.join("output");
+        let target = dir.join("elsewhere.jsonl");
+        let link = output.join("history.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&output).expect("create output");
+        std::fs::write(&target, "not ours\n").expect("seed target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        assert_eq!(
+            restrict_legacy_history(&dir).expect("a symlink is skipped"),
+            None
+        );
+        let mode = std::fs::metadata(&target)
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "the link target is not ours to change");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn history_records_transcripts_and_outputs_in_order_and_ignores_the_rest() {
         use tardis::app::events::{AppEvent, AppStatus, AppTranscriptEvent};

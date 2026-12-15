@@ -55,15 +55,22 @@ It does **not** call a real translation provider yet, and it does
     chunks, and emits `app-event` Tauri events (kind: `status`,
     `transcript`, `translation`, `error`) to the frontend.
   - `stop_live_transcription() -> Result<String, String>`
-    Signals the active session to stop; the backend emits a
-    final `status: stopped` event and the thread exits.
+    Signals the active session to stop and discards pending audio. If a
+    live `local-whisper` request is in flight, the session terminates and
+    reaps the subprocess making it, closing the client connection without
+    waiting for the transcription deadline. The server may still finish
+    inference. The session slot stays reserved through capture cleanup;
+    the backend emits `status: stopped` and the thread exits. This does not
+    cancel file transcription, processing, synthesis, or playback.
   - `get_supported_transcription_providers() -> Vec<String>`
     Returns `["mock-local", "local-whisper"]`.
 - File-based local transcription:
   - `transcribe_wav_file_local(file_path: String) -> Result<String, String>`
     Delegates to `tardis::transcription::build_provider("local-whisper")`
     so the same client served by `cargo run -- local-transcribe-file`
-    is reachable from the UI without duplicating the HTTP layer.
+    is reachable from the UI without duplicating the HTTP layer. The
+    command is async and runs the blocking client on Tauri's blocking
+    pool, so a long transcription does not freeze the window.
 - UI event payloads (serializable):
   - `tardis::app::ui_events::UiAppEvent`: flat struct emitted as
     `app-event` to the frontend.
@@ -133,6 +140,10 @@ Expected behavior with `mock-local`:
 Expected behavior with `local-whisper`:
 - Transcript: real faster-whisper output for each chunk.
 - If Docker is not running, an error event is emitted.
+- With a slow or cold server, click Stop after speaking and before the
+  transcript arrives. The session should stop without a transcript or error
+  for that utterance. Start Listening should work again without waiting for
+  that request's original deadline.
 
 ## Manual flow: transcribe a WAV from the UI
 
