@@ -630,18 +630,31 @@ fn run_live_local_transcribe() -> Result<()> {
     // names the captured loopback must fail here, not echo on the first
     // utterance.
     validate_runtime_config(&config).map_err(|e| anyhow!("invalid session config: {e}"))?;
+    // One handler for the capture loop and for `--file`. The file path
+    // used to return before this was installed, so Ctrl-C during
+    // `--provider local-whisper` killed the process before `[status] stopped`.
+    let stop = install_ctrl_c_stop()?;
     if let Some(path) = wav_file {
-        return transcription::live_local::run_notes_file(
+        return transcription::live_local::run_notes_file_with_stop(
             &config,
             std::path::Path::new(&path),
+            Some(stop),
             print_live_event,
         );
     }
-    // SIGINT is not the Tauri stop flag. Without a handler the process
-    // dies inside the capture sleep, so the runner never emits
-    // `[status] stopped` or flushes the open utterance. The first
-    // Ctrl-C requests that shutdown; a second one still kills the
-    // process if a provider call is stuck.
+    transcription::live_local::run_live_local_transcription_with_config_and_events(
+        config,
+        std::path::Path::new(config::LIVE_CHUNKS_DIR),
+        Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
+        Some(stop),
+        print_live_event,
+    )
+}
+
+/// First Ctrl-C asks the session to stop. A second one exits if a provider
+/// call is stuck and the flag is already set. Shared by the live capture
+/// loop and `--file`, which can block inside local-whisper.
+fn install_ctrl_c_stop() -> Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_handler = Arc::clone(&stop);
     ctrlc::set_handler(move || {
@@ -650,13 +663,7 @@ fn run_live_local_transcribe() -> Result<()> {
         }
     })
     .context("install the Ctrl-C handler for the live session")?;
-    transcription::live_local::run_live_local_transcription_with_config_and_events(
-        config,
-        std::path::Path::new(config::LIVE_CHUNKS_DIR),
-        Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
-        Some(stop),
-        print_live_event,
-    )
+    Ok(stop)
 }
 
 /// Which `--mode` the CLI was asked for, before respond's host list is
