@@ -856,6 +856,8 @@ async function saveCurrentSettings() {
   const config = {
     transcription_provider: providerSelect.value,
     processor_provider: processorSelect.value,
+    // Same object Start sends. Omitting it makes serde default the file
+    // to translate, and the host names live inside this object.
     mode: buildAppMode(),
     source_language: sourceLanguage.value,
     target_language: targetLanguage.value,
