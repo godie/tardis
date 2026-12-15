@@ -959,10 +959,11 @@ where
 
 /// [`run_notes_file`] plus the CLI stop flag.
 ///
-/// `--file` blocks inside the provider. The flag is the same one the
-/// Ctrl-C handler sets. A stop before the provider call still ends in
-/// `[status] stopped`. A stop during the call is whatever the provider
-/// does with it; this function still emits `stopped` when the call returns.
+/// `--file` blocks inside the provider. The flag is the same one
+/// [`crate::transcription::LocalTranscriptionProvider::transcribe_until`]
+/// watches, which is the flag `install_ctrl_c_stop` sets. A stop before
+/// or during the call ends in `[status] stopped` without waiting out the
+/// provider timeout.
 pub fn run_notes_file_with_stop<F>(
     config: &AppRuntimeConfig,
     wav_path: &Path,
@@ -1007,23 +1008,27 @@ where
         on_event(AppEvent::StatusChanged(AppStatus::Stopped));
         return Ok(());
     }
-    let target_lang = config.target_language.clone();
-    let stages = UtteranceStages {
-        provider,
-        provider_name: &config.transcription_provider,
-        processor: None,
-        process_mode: None,
-        synthesizer: None,
-        transcript_only: true,
-        on_event: &on_event,
-        output_dir: wav_path.parent().unwrap_or_else(|| Path::new(".")),
-        // `run` writes a WAV and reads these. This path transcribes an existing file.
-        sample_rate: 0,
-        channels: 0,
-        chunk_duration_ms: config.chunk_duration_ms,
-        target_language: &target_lang,
-    };
-    let _spoke = stages.transcribe_process_and_speak(1, duration_ms, wav_path, None);
+    let path_str = wav_path.to_string_lossy();
+    match provider.transcribe_until(&path_str, should_stop.as_deref()) {
+        Ok(text) => on_event(build_transcript_event(
+            1,
+            text,
+            config.transcription_provider.clone(),
+            true,
+            duration_ms,
+        )),
+        Err(_)
+            if should_stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed)) =>
+        {
+            // Ctrl-C won the race with a late provider error. The
+            // status below is the result the user asked for.
+        }
+        Err(err) => on_event(build_error_event(format!(
+            "[utterance 1] transcription error: {err}"
+        ))),
+    }
     on_event(AppEvent::StatusChanged(AppStatus::Stopped));
     Ok(())
 }
@@ -1859,6 +1864,79 @@ mod tests {
         assert!(
             started.load(Ordering::SeqCst),
             "stop must arrive during the whisper call"
+        );
+        let events = events.lock().expect("events");
+        let stopped = events
+            .iter()
+            .find(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped)))
+            .expect("a stopped status");
+        assert_eq!(
+            crate::app::events::format_app_event_for_console(stopped),
+            "[status] stopped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_during_a_hanging_whisper_returns_promptly() {
+        // A worker that accepts the upload and then never answers. It
+        // does not watch the stop flag; local-whisper has to stop
+        // waiting on its own.
+        let dir = fresh_dir("whisper-hang");
+        let wav = write_one_second_wav(&dir);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let accepted_for_server = Arc::clone(&accepted);
+        let release_for_server = Arc::clone(&release);
+        let server = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            accepted_for_server.store(true, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            while !release_for_server.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let client = crate::transcription::local_whisper::LocalWhisperClient::new(
+            format!("http://{address}"),
+            "base",
+            None,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_for_stop = Arc::clone(&accepted);
+        let stop_for_ctrlc = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !accepted_for_stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            stop_for_ctrlc.store(true, Ordering::SeqCst);
+        });
+        let config = AppRuntimeConfig {
+            transcription_provider: "local-whisper".to_string(),
+            mode: AppMode::Notes,
+            ..notes_config()
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let started = std::time::Instant::now();
+        run_notes_file_with(&config, &wav, &client, Some(Arc::clone(&stop)), |event| {
+            events.lock().expect("events").push(event)
+        })
+        .expect("file run returns when stop is set");
+        let elapsed = started.elapsed();
+        release.store(true, Ordering::SeqCst);
+        server.join().expect("hanging worker");
+
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "stop must arrive after the worker has the request"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stop must not wait out the whisper timeout, took {elapsed:?}"
         );
         let events = events.lock().expect("events");
         let stopped = events

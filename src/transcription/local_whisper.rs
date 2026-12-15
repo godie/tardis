@@ -105,6 +105,7 @@ fn wav_duration_ms(path: &Path) -> Result<u64> {
 /// [`LocalWhisperClient::new`] is the recommended entry point and
 /// matches the field-for-field parameters of
 /// [`crate::config::LOCAL_WHISPER_*`].
+#[derive(Clone)]
 pub struct LocalWhisperClient {
     /// Base URL of the local server, e.g. `http://localhost:8000`.
     /// Must **not** include the `/v1/audio/transcriptions` suffix;
@@ -292,6 +293,39 @@ impl crate::transcription::LocalTranscriptionProvider for LocalWhisperClient {
         // the canonical call-site contract; the trait only adds
         // interchangeability for future providers.
         self.transcribe_wav_file(file_path)
+    }
+
+    fn transcribe_until(
+        &self,
+        file_path: &str,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String> {
+        let Some(stop) = stop else {
+            return self.transcribe_wav_file(file_path);
+        };
+        // `send()` blocks until the server answers or the audio-derived
+        // timeout fires. The stop flag is polled on this thread; the
+        // request itself runs beside it so a Ctrl-C does not wait out
+        // that deadline. The worker is not joined: once we return, the
+        // process is on its way out and the socket dies with it.
+        let client = self.clone();
+        let path = file_path.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.transcribe_wav_file(&path));
+        });
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("transcription stopped");
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("transcription ended without a result");
+                }
+            }
+        }
     }
 }
 

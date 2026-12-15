@@ -26,6 +26,8 @@ pub mod mock_local;
 pub mod pipeline;
 pub mod transcriber;
 
+use std::sync::atomic::AtomicBool;
+
 use anyhow::Result;
 
 /// Provider-agnostic local transcription contract.
@@ -58,6 +60,17 @@ pub trait LocalTranscriptionProvider {
     /// call. Callers (CLI, pipelines, future hot-paths) depend only
     /// on this trait: file in, text out.
     fn transcribe(&self, file_path: &str) -> Result<String>;
+
+    /// Transcribe `file_path`, returning early when `stop` is set.
+    ///
+    /// The default ignores the flag and calls [`transcribe`](Self::transcribe).
+    /// `local-whisper` overrides it: the HTTP call stays on a worker thread,
+    /// and this method stops waiting as soon as the flag flips instead of
+    /// sitting out the request timeout.
+    fn transcribe_until(&self, file_path: &str, stop: Option<&AtomicBool>) -> Result<String> {
+        let _ = stop;
+        self.transcribe(file_path)
+    }
 }
 
 // ===== Provider dispatch =================================================
