@@ -42,9 +42,9 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
@@ -258,6 +258,41 @@ fn notes_wav_duration_ms(path: &Path) -> Result<u64> {
     Ok(u64::from(reader.duration()) * 1_000 / u64::from(spec.sample_rate))
 }
 
+/// A notes session keeps its WAVs. Each session gets its own directory
+/// under `parent`, so the next run cannot overwrite `live_utterance_001.wav`
+/// or leave a longer previous run mixed in with the new files.
+fn notes_session_dir(parent: &Path) -> Result<PathBuf> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for suffix in 1..10_000 {
+        let name = if suffix == 1 {
+            format!("session-{millis}")
+        } else {
+            format!("session-{millis}-{suffix}")
+        };
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                private_fs::create_private_dir(&path).with_context(|| {
+                    format!("prepare private notes session dir {}", path.display())
+                })?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("create notes session dir {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "could not create a notes session directory under {}",
+        parent.display()
+    )
+}
+
 /// Whether this capture tick should leave the loop.
 ///
 /// A stop flag and a finite window are both real exits. The flag used
@@ -466,6 +501,14 @@ where
         config.max_utterance_ms,
         endpoint::frames_for_ms(config.max_utterance_ms, config.chunk_duration_ms),
     );
+    // Notes keeps every WAV. A fresh directory per session means the next
+    // run does not overwrite `live_utterance_001.wav` from the previous one.
+    let notes_session = if process_mode.is_none() {
+        Some(notes_session_dir(output_dir)?)
+    } else {
+        None
+    };
+    let output_dir = notes_session.as_deref().unwrap_or(output_dir);
     println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
@@ -824,10 +867,20 @@ where
         speaker: Option<&mut Speaker<'_>>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
-        let result = self.provider.transcribe(&wav_path_str, self.should_stop);
-        // Stop may race with a reply already in the pipe. Do not start
-        // downstream work or report a provider error for a discarded turn.
-        if self.should_stop.is_some_and(LiveStop::requested) {
+        // A notes flush runs after Stop is already set. Passing that flag
+        // makes the provider return Ok(None), so the WAV is saved and the
+        // transcript is dropped. Transcribe that kept note without the
+        // flag. An in-flight notes request still receives the flag, so
+        // Ctrl-C during the HTTP call can cancel it.
+        let cancel = match self.should_stop {
+            Some(stop) if self.transcript_only && LiveStop::requested(stop) => None,
+            other => other,
+        };
+        let result = self.provider.transcribe(&wav_path_str, cancel);
+        // Stop may race with a reply already in the pipe. Translate and
+        // respond drop that turn so shutdown does not start another model
+        // request. Notes keeps a transcript it already has.
+        if !self.transcript_only && self.should_stop.is_some_and(LiveStop::requested) {
             return false;
         }
         match result {
@@ -994,25 +1047,27 @@ where
         on_event(AppEvent::StatusChanged(AppStatus::Stopped));
         return Ok(());
     }
-    let target_lang = config.target_language.clone();
-    let stages = UtteranceStages {
-        provider,
-        should_stop,
-        provider_name: &config.transcription_provider,
-        processor: None,
-        process_mode: None,
-        synthesizer: None,
-        transcript_only: true,
-        audio_source: config.audio_source,
-        on_event: &on_event,
-        output_dir: wav_path.parent().unwrap_or_else(|| Path::new(".")),
-        // `run` writes a WAV and reads these. This path transcribes an existing file.
-        sample_rate: 0,
-        channels: 0,
-        chunk_duration_ms: config.chunk_duration_ms,
-        target_language: &target_lang,
-    };
-    let _spoke = stages.transcribe_process_and_speak(1, duration_ms, wav_path, None);
+    let path_str = wav_path.to_string_lossy();
+    match provider.transcribe(&path_str, should_stop) {
+        Ok(Some(text)) => on_event(build_transcript_event(
+            1,
+            text,
+            config.transcription_provider.clone(),
+            true,
+            duration_ms,
+            config.audio_source,
+        )),
+        // Stop cancelled the request. No transcript and no provider error.
+        Ok(None) => {}
+        Err(err) if should_stop.is_some_and(LiveStop::requested) => {
+            let _ = err;
+        }
+        Err(err) => {
+            let message = format!("[utterance 1] transcription error: {err}");
+            on_event(build_error_event(message.clone()));
+            return Err(err.context(message));
+        }
+    }
     on_event(AppEvent::StatusChanged(AppStatus::Stopped));
     Ok(())
 }
@@ -1834,9 +1889,17 @@ mod tests {
         let dir = fresh_dir("ctrlc");
         let provider = MockLocalProvider::new();
         let events = std::sync::Mutex::new(Vec::new());
+        // The flag is already raised, the way Ctrl-C leaves it before the
+        // flush. Passing it through would cancel the transcription of the
+        // note this shutdown just decided to keep.
+        let stop = AtomicBool::new(true);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
         let stages = UtteranceStages {
             provider: &provider,
-            should_stop: None,
+            should_stop: Some(&live_stop),
             provider_name: "mock-local",
             processor: None,
             process_mode: None,
@@ -1882,6 +1945,61 @@ mod tests {
         assert!(
             std::fs::metadata(&wav).expect("wav metadata").len() > 0,
             "the kept chunk must not be empty"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_sessions_do_not_share_a_wav_directory() {
+        let parent = fresh_dir("sessions");
+        let first = notes_session_dir(&parent).expect("first session");
+        let marker = first.join("live_utterance_001.wav");
+        std::fs::write(&marker, b"kept").expect("marker");
+        let second = notes_session_dir(&parent).expect("second session");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&marker).expect("marker still there"), b"kept");
+        assert!(!second.join("live_utterance_001.wav").exists());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn notes_file_provider_failure_returns_an_error() {
+        struct FailingProvider;
+        impl crate::transcription::LocalTranscriptionProvider for FailingProvider {
+            fn name(&self) -> &'static str {
+                "local-whisper"
+            }
+            fn transcribe(
+                &self,
+                _file_path: &str,
+                _stop: Option<&LiveStop<'_>>,
+            ) -> Result<Option<String>> {
+                anyhow::bail!("connection refused")
+            }
+        }
+
+        let dir = fresh_dir("file-fail");
+        let wav = write_one_second_wav(&dir);
+        let events = std::sync::Mutex::new(Vec::new());
+        let err = run_notes_file_with(&notes_config(), &wav, &FailingProvider, None, |event| {
+            events.lock().expect("events").push(event);
+        })
+        .expect_err("a provider failure must fail the one-shot command");
+        assert!(
+            err.to_string().contains("connection refused"),
+            "the command error must name the provider failure, got: {err}"
+        );
+        let events = events.lock().expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::Error(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped))),
+            "a failed file run must not look like a clean stop"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
