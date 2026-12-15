@@ -25,8 +25,26 @@ pub mod mock;
 pub mod mock_local;
 pub mod pipeline;
 pub mod transcriber;
+#[doc(hidden)]
+pub mod whisper_worker;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
+
+/// Stop signal for a live session and the executable that handles
+/// [`whisper_worker::maybe_run`] before its normal startup.
+pub struct LiveStop<'a> {
+    pub signal: &'a AtomicBool,
+    pub worker_exe: &'a Path,
+}
+
+impl LiveStop<'_> {
+    pub(super) fn requested(&self) -> bool {
+        self.signal.load(Ordering::Relaxed)
+    }
+}
 
 /// Provider-agnostic local transcription contract.
 ///
@@ -54,12 +72,24 @@ pub trait LocalTranscriptionProvider: Send + Sync {
     /// (binary). Used by future provider-selection flags.
     fn name(&self) -> &'static str;
 
-    /// Transcribe a WAV file on disk and return the plaintext.
+    /// Transcribe a WAV file.
     ///
-    /// Implementations encapsulate the network / process / cloud
-    /// call. Callers (CLI, pipelines, future hot-paths) depend only
-    /// on this trait: file in, text out.
-    fn transcribe(&self, file_path: &str) -> Result<String>;
+    /// `stop` is the live session's Stop flag. `Ok(None)` means Stop
+    /// cancelled the request: no transcript and no provider error.
+    /// An empty string inside `Ok(Some(_))` is a real transcript of
+    /// silence. `stop == None` is file transcription and runs to the
+    /// provider's deadline. A provider that can block must notice the
+    /// flag while the request is in flight, not only before it starts.
+    /// `local-whisper` does that by killing its worker process, which
+    /// closes the HTTP connection. There is no second wait-and-poll path.
+    fn transcribe(&self, file_path: &str, stop: Option<&LiveStop<'_>>) -> Result<Option<String>>;
+
+    /// Transcribe a live utterance. `Ok(None)` means Stop cancelled it,
+    /// distinct from a successful empty transcript or a provider failure.
+    /// The default hands the flag to [`Self::transcribe`].
+    fn transcribe_live(&self, file_path: &str, stop: &LiveStop<'_>) -> Result<Option<String>> {
+        self.transcribe(file_path, Some(stop))
+    }
 }
 
 // ===== Provider dispatch =================================================
@@ -106,14 +136,18 @@ impl ProviderKind {
     /// Construct a boxed provider. Reads [`crate::config::LOCAL_WHISPER_*`]
     /// for the faster-whisper variant; the mock variant needs no
     /// configuration.
-    pub fn build(&self) -> Box<dyn LocalTranscriptionProvider> {
+    ///
+    /// Fallible because the faster-whisper variant builds its HTTP
+    /// client here; the mock variant cannot fail. Nothing is sent over
+    /// the network, so a missing container is not a construction error.
+    pub fn build(&self) -> Result<Box<dyn LocalTranscriptionProvider>> {
         match self {
-            Self::LocalWhisper => Box::new(local_whisper::LocalWhisperClient::new(
+            Self::LocalWhisper => Ok(Box::new(local_whisper::LocalWhisperClient::new(
                 crate::config::LOCAL_WHISPER_BASE_URL,
                 crate::config::LOCAL_WHISPER_MODEL,
                 Some(crate::config::LOCAL_WHISPER_LANGUAGE.to_string()),
-            )),
-            Self::MockLocal => Box::new(mock_local::MockLocalProvider::new()),
+            )?)),
+            Self::MockLocal => Ok(Box::new(mock_local::MockLocalProvider::new())),
         }
     }
 }
@@ -139,7 +173,7 @@ pub fn build_provider(name: &str) -> Result<Box<dyn LocalTranscriptionProvider>>
             valid.join(", ")
         )
     })?;
-    Ok(kind.build())
+    kind.build()
 }
 
 // ===== Unit tests ========================================================
@@ -218,8 +252,8 @@ mod tests {
         let provider = build_provider("mock-local").unwrap();
         assert_eq!(provider.name(), "mock-local");
         assert_eq!(
-            provider.transcribe("a/b/c.wav").unwrap(),
-            "mock transcript for c.wav"
+            provider.transcribe("a/b/c.wav", None).unwrap().as_deref(),
+            Some("mock transcript for c.wav")
         );
     }
 

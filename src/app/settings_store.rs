@@ -1,9 +1,9 @@
 //! Pure helpers for persisting [`AppRuntimeConfig`] to a JSON
 //! file on disk.
 //!
-//! Persistence lives behind two pure helpers
-//! ([`save_to_path`] / [`load_from_path_or_default`]) plus a
-//! path builder ([`settings_file_path`]) so:
+//! Persistence lives behind [`save_to_path`], [`load_from_path`],
+//! [`load_from_path_or_default`], and a path builder
+//! ([`settings_file_path`]) so:
 //!
 //! * the CLI can target any directory it likes (tests use
 //!   `std::env::temp_dir()`)
@@ -18,9 +18,10 @@
 //! (FS I/O, parse, serialize, atomic rename, and validation)
 //! with the underlying std / serde error preserved so callers
 //! can format a useful diagnostic. Round-trip is best-effort:
-//! `load_from_path_or_default` returns
+//! [`load_from_path_or_default`] returns
 //! [`AppRuntimeConfig::default`] when the file does not exist so
-//! "first run" is not an error.
+//! "first run" is not an error. [`load_from_path`] does not:
+//! a missing file is [`SettingsStoreError::Io`].
 //!
 //! Atomicity is guaranteed by a write-then-rename pattern with
 //! an explicit `sync_all()` on the temp file before the rename;
@@ -154,28 +155,39 @@ pub fn save_to_path(path: &Path, config: &AppRuntimeConfig) -> Result<(), Settin
     Ok(())
 }
 
-/// Read [`AppRuntimeConfig`] from `path`. If the file does not
-/// exist, returns `Ok(AppRuntimeConfig::default())`; the
-/// "first run" case is **not** an error.
+/// Read [`AppRuntimeConfig`] from `path`.
+///
+/// A missing file is [`SettingsStoreError::Io`] with
+/// [`io::ErrorKind::NotFound`]. Callers that treat a first run as
+/// the default config should use [`load_from_path_or_default`].
 ///
 /// The parsed config is normalized and validated before being
 /// returned. A corrupt or out-of-bounds file surfaces as
 /// [`SettingsStoreError::Parse`] or
-/// [`SettingsStoreError::Validation`] so the caller can decide
-/// whether to fall back to defaults or surface the failure.
-pub fn load_from_path_or_default(path: &Path) -> Result<AppRuntimeConfig, SettingsStoreError> {
-    let bytes = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(AppRuntimeConfig::default());
-        }
-        Err(e) => return Err(SettingsStoreError::Io(e)),
-    };
+/// [`SettingsStoreError::Validation`].
+pub fn load_from_path(path: &Path) -> Result<AppRuntimeConfig, SettingsStoreError> {
+    let bytes = fs::read_to_string(path)?;
     let parsed: AppRuntimeConfig =
         serde_json::from_str(&bytes).map_err(SettingsStoreError::Parse)?;
     let normalized = normalize_runtime_config(parsed);
     validate_runtime_config(&normalized).map_err(SettingsStoreError::Validation)?;
     Ok(normalized)
+}
+
+/// Read [`AppRuntimeConfig`] from `path`. If the file does not
+/// exist, returns `Ok(AppRuntimeConfig::default())`; the
+/// "first run" case is **not** an error.
+///
+/// Other failures match [`load_from_path`]: corrupt JSON and
+/// out-of-bounds values are errors, and so is any I/O error
+/// other than [`io::ErrorKind::NotFound`].
+pub fn load_from_path_or_default(path: &Path) -> Result<AppRuntimeConfig, SettingsStoreError> {
+    match load_from_path(path) {
+        Err(SettingsStoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(AppRuntimeConfig::default())
+        }
+        other => other,
+    }
 }
 
 /// `<path>.tmp`: a stable suffix for the staged write, so a
@@ -191,10 +203,11 @@ fn tmp_path(path: &Path) -> PathBuf {
 // The two serialization helpers below mirror the
 // `serialize_runtime_config` / `deserialize_runtime_config` API
 // the user-facing plan asks for: pure (no FS), `anyhow`-typed,
-// pretty JSON. The file-bound `save_to_path` /
-// `load_from_path_or_default` are the actual production path
-// (atomic write + load-returns-default-on-missing). These thin
-// helpers are the building blocks those wrap, and the entry
+// pretty JSON. The file-bound `save_to_path`,
+// `load_from_path`, and `load_from_path_or_default` are the
+// production path (atomic write, strict load, and
+// load-returns-default-on-missing). These thin helpers are the
+// building blocks those wrap, and the entry
 // points CLI smoke commands and unit tests use to exercise
 // normalization + validation in isolation.
 //
@@ -592,6 +605,20 @@ mod tests {
         // Never saved; load must still succeed and return defaults.
         let loaded = load_from_path_or_default(&path).expect("missing file is not Err");
         assert_eq!(loaded, AppRuntimeConfig::default());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn load_from_path_rejects_missing_file() {
+        let dir = fresh_temp_dir("strict_missing");
+        let path = settings_file_path(&dir);
+        let err = load_from_path(&path).expect_err("missing file is an error");
+        match err {
+            SettingsStoreError::Io(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("expected Io(NotFound), got: {other:?}"),
+        }
         cleanup(&dir);
     }
 

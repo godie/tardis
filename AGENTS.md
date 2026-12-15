@@ -149,12 +149,17 @@ These take a path from the caller and touch the filesystem:
 
 `history` only formats JSONL records. The Tauri crate owns that file.
 
-Anything else in `app/` that reaches for the filesystem is a bug.
+Anything else in `app/` that reaches for the filesystem is a bug. The
+file-bound session export writer lives at the crate root
+(`src/session_store.rs`), beside `config.rs`, and takes both the session and
+the export directory from its caller.
 
 ## Two transcription abstractions, not interchangeable
 
 - `transcription::LocalTranscriptionProvider` (`src/transcription/mod.rs`,
-  `transcribe(&self, file_path: &str) -> Result<String>`): file in, text out.
+  `transcribe(&self, file_path: &str, stop: Option<&LiveStop>) -> Result<Option<String>>`):
+  file in, text out. `Ok(None)` means Stop cancelled a live request. File
+  transcription passes `None` and keeps the provider deadline.
   The real backends implement it (`LocalWhisperClient`, `MockLocalProvider`),
   and the live runner calls it through `ProviderKind` / `build_provider`. New
   HTTP or sidecar backends go here.
