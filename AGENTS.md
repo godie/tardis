@@ -34,13 +34,17 @@ PR report, and is not a reason to install anything.
 capture audio -> transcribe -> process (LLM) -> synthesize -> play
 ```
 
-Every use case runs the same five stages. Only `process` differs, and the
-difference is configuration, not a separate pipeline:
+Every use case runs capture, then transcription. `translate` and
+`respond` continue through process, synthesis, and playback. Only the
+process prompt differs between those two, and that difference is
+configuration. `notes` stops after the transcript: no processor, no
+synthesizer, no playback.
 
 | Mode | Prompt intent | Output language | When it acts |
 | --- | --- | --- | --- |
 | `translate` | Restate the segment in the target language, add nothing | target (differs from source) | Every speech segment |
 | `respond` | Answer as the host, using session context | same as input | Only when the decision step says so |
+| `notes` | Transcribe the segment and stop | n/a | Every speech segment |
 
 Invariants:
 
