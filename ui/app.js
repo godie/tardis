@@ -532,7 +532,6 @@ function setupEventListener() {
 
   const subscription = window.__TAURI__.event.listen("app-event", (event) => {
     const payload = event.payload;
-    log("app-event:", payload);
 
     switch (payload.kind) {
       case "status": {
@@ -711,6 +710,10 @@ async function loadFromBackendSettings() {
         opt.textContent = name;
         providerSelect.appendChild(opt);
       }
+      // Replacing the options clears the value assigned above. Write the
+      // saved provider back, the same way the processor list does below,
+      // or a persisted `local-whisper` comes back as the first option.
+      providerSelect.value = defaults?.transcription_provider ?? providerSelect.value;
       log("loaded supported providers:", providers);
     }
   } catch (error) {
@@ -819,6 +822,9 @@ async function saveCurrentSettings() {
   const config = {
     transcription_provider: providerSelect.value,
     processor_provider: processorSelect.value,
+    // Same object Start sends. Omitting it makes serde default the file
+    // to translate, and the host names live inside this object.
+    mode: buildAppMode(),
     source_language: sourceLanguage.value,
     target_language: targetLanguage.value,
     chunk_duration_ms: chunk.value,
