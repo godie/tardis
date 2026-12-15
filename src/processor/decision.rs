@@ -22,8 +22,9 @@ use crate::processor::processor::RespondPolicy;
 /// What layer a decided to do with an utterance.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
-    /// Answer the host: generate a reply, pass it through layer b, and
-    /// speak it if the guard allows.
+    /// Answer the host: generate a reply and pass it through layer b.
+    /// The reply stays on screen in v1, because synthesis needs an
+    /// explicit host approval step the app does not have yet.
     Answer,
     /// Surface a suggestion in the UI, never synthesized: a commitment
     /// request and the host's own words determine what is suggested. It
@@ -74,21 +75,8 @@ pub fn is_commitment_request(text: &str) -> bool {
     let lowered = text.trim().replace('¿', "").to_lowercase();
     let trimmed = lowered.trim();
 
-    // Dates and booking windows.
-    const DATE_WORDS: [&str; 11] = [
-        "mañana",
-        "manana",
-        "tomorrow",
-        "next week",
-        "la semana que viene",
-        "el lunes",
-        "el martes",
-        "el miércoles",
-        "el jueves",
-        "el viernes",
-        "el domingo",
-    ];
-    if DATE_WORDS.iter().any(|word| trimmed.contains(word)) {
+    // Dates and booking windows. The phrase list is shared with layer b.
+    if crate::processor::date_words::contains_date_word(trimmed) {
         return true;
     }
 
@@ -216,6 +204,11 @@ mod tests {
         let policy = responding_policy();
         let cases = [
             "Ana, can you confirm the price by Friday?",
+            // Weekday only: no "can you … by …" and no amount, so the
+            // shared date list is what makes these suggestions.
+            "Ana, can we meet on Friday?",
+            "Ana, ¿nos vemos el sábado?",
+            "Ana, ¿te parece el sabado?",
             "Ana, mañana te lo pago",
             "ana, ¿cuánto cuesta el pasaje?",
             "Ana, next week hay que juntar 500 €",
