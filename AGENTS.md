@@ -34,13 +34,17 @@ PR report, and is not a reason to install anything.
 capture audio -> transcribe -> process (LLM) -> synthesize -> play
 ```
 
-Every use case runs the same five stages. Only `process` differs, and the
-difference is configuration, not a separate pipeline:
+Every use case runs capture, then transcription. `translate` and
+`respond` continue through process, synthesis, and playback. Only the
+process prompt differs between those two, and that difference is
+configuration. `notes` stops after the transcript: no processor, no
+synthesizer, no playback.
 
 | Mode | Prompt intent | Output language | When it acts |
 | --- | --- | --- | --- |
 | `translate` | Restate the segment in the target language, add nothing | target (differs from source) | Every speech segment |
 | `respond` | Answer as the host, using session context | same as input | Only when the decision step says so |
+| `notes` | Transcribe the segment and stop | n/a | Every speech segment |
 
 Invariants:
 
@@ -111,7 +115,7 @@ One Rust crate plus a Tauri crate and a static frontend:
 - `src/processor/` the process stage: `Processor`, the mock, the LLM client,
   the prompt.
 - `src/synthesis/` the `Synthesizer` trait and its mock.
-- `src/app/` config, events, state, orchestration, settings and history.
+- `src/app/` config, events, state, orchestration, settings, history and notes.
 - `src/main.rs` the CLI dispatcher; `src/config.rs` the shared constants.
 - `src-tauri/` the desktop shell: commands, session lifecycle, file paths.
 - `ui/` static HTML/JS/CSS plus the Playwright specs.
@@ -126,9 +130,9 @@ When you add a module, mirror an existing one:
 - **Hardware glue** (CPAL, microphone permission) gets no unit tests. Verify
   it with `cargo run -- <mode>`.
 - **File and path logic** is testable when it is worth pinning: path handling,
-  atomic writes, partial appends. `app::settings_store` and the Tauri history
-  writer prove theirs with temp directories. A pure formatter (`app::history`)
-  needs none: it takes a string and returns one.
+  atomic writes, partial appends. `app::settings_store`, `app::notes`, and
+  the Tauri history writer prove theirs with temp directories. A pure
+  formatter (`app::history`) needs none: it takes a string and returns one.
 
 ## The `app/` layer
 
@@ -136,19 +140,26 @@ When you add a module, mirror an existing one:
 Tauri shell share. It never opens CPAL, Docker or HTTP handles, and it never
 decides a filesystem path.
 
-Two deliberate exceptions, both taking a path from the caller:
+These take a path from the caller and touch the filesystem:
 
 - `settings_store` reads and writes the settings file with an atomic
   write-then-rename.
-- `history` formats JSONL records; the Tauri crate owns the file and writes
-  them.
+- `session_store` writes a finished session export.
+- `notes` appends one Markdown line per utterance and flushes it.
 
-Anything else in `app/` that reaches for the filesystem is a bug.
+`history` only formats JSONL records. The Tauri crate owns that file.
+
+Anything else in `app/` that reaches for the filesystem is a bug. The
+file-bound session export writer lives at the crate root
+(`src/session_store.rs`), beside `config.rs`, and takes both the session and
+the export directory from its caller.
 
 ## Two transcription abstractions, not interchangeable
 
 - `transcription::LocalTranscriptionProvider` (`src/transcription/mod.rs`,
-  `transcribe(&self, file_path: &str) -> Result<String>`): file in, text out.
+  `transcribe(&self, file_path: &str, stop: Option<&LiveStop>) -> Result<Option<String>>`):
+  file in, text out. `Ok(None)` means Stop cancelled a live request. File
+  transcription passes `None` and keeps the provider deadline.
   The real backends implement it (`LocalWhisperClient`, `MockLocalProvider`),
   and the live runner calls it through `ProviderKind` / `build_provider`. New
   HTTP or sidecar backends go here.

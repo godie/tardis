@@ -13,7 +13,9 @@
 //! [`service::AppService::run_mock_text_flow`]); the live path builds the
 //! same [`events::AppEvent`] values in [`live_events`], and the Tauri shell
 //! maps them to serializable payloads in [`ui_events`]. [`settings_store`]
-//! persists [`config::AppRuntimeConfig`] to the OS config dir.
+//! persists [`config::AppRuntimeConfig`] to the OS config dir. [`notes`]
+//! appends a Markdown transcript one utterance at a time; the caller
+//! supplies the path.
 //!
 //! The layer holds **no** CPAL stream, no Docker conduit, and no HTTP
 //! client: audio devices and providers are injected by the CLI and
@@ -24,11 +26,11 @@ pub mod config;
 pub mod events;
 pub mod history;
 pub mod live_events;
+pub mod notes;
 pub mod service;
 pub mod session;
 pub mod session_export;
 pub mod session_phase;
-pub mod session_store;
 pub mod settings_store;
 pub mod state;
 pub mod ui_events;

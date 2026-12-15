@@ -100,11 +100,13 @@ fn wav_duration_ms(path: &Path) -> Result<u64> {
 /// future providers (`whisper.cpp` binary, cloud APIs, etc.) can be
 /// substituted at the call site without altering CLI code.
 ///
-/// All fields are `pub` so the CLI can print them as diagnostics
-/// without going through getters; the constructor
+/// The three configuration fields are `pub` so the CLI can print them
+/// as diagnostics without going through getters; the constructor
 /// [`LocalWhisperClient::new`] is the recommended entry point and
 /// matches the field-for-field parameters of
-/// [`crate::config::LOCAL_WHISPER_*`].
+/// [`crate::config::LOCAL_WHISPER_*`]. The HTTP client is private and
+/// built once per provider. Calls made in the same process can reuse
+/// connections; cancellable live requests each use a separate worker.
 pub struct LocalWhisperClient {
     /// Base URL of the local server, e.g. `http://localhost:8000`.
     /// Must **not** include the `/v1/audio/transcriptions` suffix;
@@ -120,22 +122,34 @@ pub struct LocalWhisperClient {
     /// adds a `language` form field; `None` omits it so the server
     /// runs auto-detection.
     pub language: Option<String>,
+    /// Reused across [`LocalWhisperClient::transcribe_wav_file`] calls so
+    /// a long session keeps its connections alive.
+    client: reqwest::blocking::Client,
 }
 
 impl LocalWhisperClient {
     /// Construct from `(base_url, model, language)`. The `Option`
     /// dimension lets callers skip the language form field for
     /// auto-detection when desired.
+    ///
+    /// Fallible because the HTTP client is built here, once per
+    /// provider. Nothing is sent over the network: a missing Docker
+    /// container is still a `transcribe_wav_file` error, not a
+    /// construction one.
     pub fn new(
         base_url: impl Into<String>,
         model: impl Into<String>,
         language: Option<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .context("building the faster-whisper HTTP client")?;
+        Ok(Self {
             base_url: base_url.into(),
             model: model.into(),
             language,
-        }
+            client,
+        })
     }
 
     /// POST a WAV file on disk to `/v1/audio/transcriptions` and
@@ -194,29 +208,13 @@ impl LocalWhisperClient {
             form = form.text("language", lang.clone());
         }
 
-        let client = reqwest::blocking::Client::builder()
+        let response = self
+            .client
+            .post(url)
             .timeout(timeout)
-            .build()
-            .context("building reqwest blocking client")?;
-
-        let response = client.post(url).multipart(form).send().map_err(|err| {
-            if err.is_timeout() {
-                request_timeout_error(url, "did not answer", timeout, audio_ms)
-            } else if err.is_connect() {
-                // Docker is only the likely cause when the connection
-                // itself failed. DNS, TLS and multipart errors get the
-                // operation context without that guess.
-                anyhow::Error::new(err).context(format!(
-                    "sending POST request to local faster-whisper server at {} \
-                     — is the Docker container running? \
-                     (try: docker compose -f docker/faster-whisper/docker-compose.yml up)",
-                    url
-                ))
-            } else {
-                anyhow::Error::new(err)
-                    .context(format!("sending POST request to local server at {url}"))
-            }
-        })?;
+            .multipart(form)
+            .send()
+            .map_err(|err| whisper_request_error(err, url, timeout, audio_ms))?;
 
         let status = response.status();
         let body = read_capped_body(response, MAX_RESPONSE_BYTES);
@@ -258,6 +256,25 @@ impl LocalWhisperClient {
     }
 }
 
+fn whisper_request_error(
+    err: reqwest::Error,
+    url: &str,
+    timeout: Duration,
+    audio_ms: u64,
+) -> anyhow::Error {
+    if err.is_timeout() {
+        request_timeout_error(url, "did not answer", timeout, audio_ms)
+    } else if err.is_connect() {
+        anyhow::Error::new(err).context(format!(
+            "sending POST request to local faster-whisper server at {url} \
+             — is the Docker container running? \
+             (try: docker compose -f docker/faster-whisper/docker-compose.yml up)"
+        ))
+    } else {
+        anyhow::Error::new(err).context(format!("sending POST request to local server at {url}"))
+    }
+}
+
 /// The timeout message for one stage of the request. `stage` names what
 /// ran out of time, so a body stall is not reported as silence.
 fn request_timeout_error(
@@ -286,12 +303,21 @@ impl crate::transcription::LocalTranscriptionProvider for LocalWhisperClient {
         "local-whisper (faster-whisper Docker HTTP, OpenAI-compatible)"
     }
 
-    fn transcribe(&self, file_path: &str) -> Result<String> {
-        // Trait method delegates to the inherent public method so the
-        // concrete spec-mandated name (`transcribe_wav_file`) remains
-        // the canonical call-site contract; the trait only adds
-        // interchangeability for future providers.
-        self.transcribe_wav_file(file_path)
+    fn transcribe(
+        &self,
+        file_path: &str,
+        stop: Option<&super::LiveStop<'_>>,
+    ) -> Result<Option<String>> {
+        // Live Stop kills the worker process, which closes the HTTP
+        // connection. File transcription passes None and keeps the
+        // audio-derived deadline in this process. The worker calls
+        // `transcribe_wav_file`, so this arm does not recurse.
+        match stop {
+            Some(stop) => {
+                super::whisper_worker::transcribe(stop.worker_exe, self, file_path, stop.signal)
+            }
+            None => self.transcribe_wav_file(file_path).map(Some),
+        }
     }
 }
 
@@ -301,6 +327,7 @@ impl crate::transcription::LocalTranscriptionProvider for LocalWhisperClient {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{Read, Write};
 
     // ---- build_transcription_url --------------------------------------
 
@@ -513,7 +540,7 @@ mod tests {
     fn a_stalled_local_server_hits_the_request_timeout() {
         let (address, server) = spawn_stalling_server(None);
         let path = stub_upload_file("stalled_head");
-        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None);
+        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None).unwrap();
 
         let started = std::time::Instant::now();
         let err = client
@@ -550,7 +577,7 @@ mod tests {
         let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"text\":".to_vec();
         let (address, server) = spawn_stalling_server(Some(response));
         let path = stub_upload_file("stalled_body");
-        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None);
+        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None).unwrap();
 
         let err = client
             .post_multipart(
@@ -572,27 +599,171 @@ mod tests {
         server.join().expect("server thread");
     }
 
+    fn refused_address() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        listener.local_addr().expect("listener address")
+    }
+
     #[test]
     fn connection_refused_keeps_the_docker_hint() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
-        let address = listener.local_addr().expect("listener address");
-        drop(listener);
-        let path = stub_upload_file("refused");
-        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None);
-
-        let err = client
-            .post_multipart(
-                &build_transcription_url(&client.base_url),
-                &path,
-                Duration::from_secs(2),
-                1_000,
-            )
+        let url = build_transcription_url(&format!("http://{}", refused_address()));
+        let timeout = Duration::from_secs(2);
+        // A buffered request has no upload channel that can mask the connect error.
+        let err = reqwest::blocking::Client::new()
+            .post(&url)
+            .timeout(timeout)
+            .send()
             .expect_err("a refused connection must produce an error");
-        let _ = std::fs::remove_file(&path);
+        assert!(err.is_connect(), "expected a connection error: {err:?}");
+        let err = whisper_request_error(err, &url, timeout, 1_000);
 
         assert!(
             err.to_string().contains("Docker container running"),
             "connect failures should keep the Docker hint, got: {err}"
+        );
+    }
+
+    #[test]
+    fn refused_multipart_upload_reports_the_post_and_url() {
+        let address = refused_address();
+        let path = stub_wav_path("refused_upload");
+        write_test_wav(&path, 512_000);
+        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None).unwrap();
+        let url = build_transcription_url(&client.base_url);
+        let result = client.post_multipart(&url, &path, Duration::from_secs(2), 64_000);
+        std::fs::remove_file(&path).expect("remove upload fixture");
+
+        // Reqwest can report a closed upload channel instead of the TCP refusal.
+        let err = result.expect_err("a refused upload must produce an error");
+        let message = err.to_string();
+        assert!(message.starts_with("sending POST request"), "{err:#}");
+        assert!(message.contains(&url), "{err:#}");
+        let cause = err.downcast_ref::<reqwest::Error>().expect("reqwest cause");
+        assert_eq!(
+            message.contains("Docker container running"),
+            cause.is_connect()
+        );
+    }
+
+    // ---- new ----------------------------------------------------------
+
+    #[test]
+    fn new_builds_the_client_and_keeps_the_config() {
+        // Building an HTTP client sends nothing: the Docker container is
+        // only reached from `transcribe_wav_file`.
+        let client = LocalWhisperClient::new("http://localhost:8000", "base", Some("es".into()))
+            .expect("building the HTTP client must succeed");
+        assert_eq!(client.base_url, "http://localhost:8000");
+        assert_eq!(client.model, "base");
+        assert_eq!(client.language.as_deref(), Some("es"));
+    }
+
+    // ---- client reuse --------------------------------------------------
+
+    // A loopback stub, not Docker: two requests served over one connection.
+    // The assertions below fail if a per-call client comes back, because
+    // the second request would arrive on a second connection.
+
+    /// One HTTP/1.1 response body the stub sends for every request.
+    const STUB_BODY: &[u8] = br#"{"text": "stub transcript"}"#;
+
+    /// Serve `requests` requests, reusing the connection whenever the
+    /// client does, and return how many connections it took.
+    fn serve_keep_alive(
+        listener: std::net::TcpListener,
+        requests: usize,
+    ) -> std::io::Result<usize> {
+        let mut connections = 0;
+        let mut served = 0;
+        while served < requests {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+            connections += 1;
+            while served < requests {
+                if read_request(&mut stream)?.is_none() {
+                    break;
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    STUB_BODY.len()
+                )?;
+                stream.write_all(STUB_BODY)?;
+                served += 1;
+            }
+        }
+        Ok(connections)
+    }
+
+    /// Consume one request (header block + declared body) so the next read
+    /// starts at the next request. `Ok(None)` means the client closed.
+    fn read_request(stream: &mut std::net::TcpStream) -> std::io::Result<Option<()>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let body_start = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let needed = body_start + content_length(&buf[..body_start])?;
+        while buf.len() < needed {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(Some(()))
+    }
+
+    /// `Content-Length` from a header block, `0` when absent.
+    fn content_length(headers: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(headers);
+        for line in text.lines() {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                return value.trim().parse().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bad content-length")
+                });
+            }
+        }
+        Ok(0)
+    }
+
+    #[test]
+    fn two_transcriptions_reuse_one_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback stub");
+        let address = listener.local_addr().expect("stub address");
+        let server = std::thread::spawn(move || serve_keep_alive(listener, 2));
+
+        let wav = stub_wav_path("client_reuse");
+        write_test_wav(&wav, 8_000);
+        let wav_arg = wav.to_string_lossy().to_string();
+        let client = LocalWhisperClient::new(format!("http://{address}"), "base", None)
+            .expect("build the HTTP client");
+
+        assert_eq!(
+            client.transcribe_wav_file(&wav_arg).expect("first request"),
+            "stub transcript"
+        );
+        assert_eq!(
+            client
+                .transcribe_wav_file(&wav_arg)
+                .expect("second request"),
+            "stub transcript"
+        );
+
+        let connections = server.join().expect("stub thread").expect("stub IO");
+        std::fs::remove_file(&wav).expect("remove temp WAV");
+        assert_eq!(
+            connections, 1,
+            "both requests must share the provider's one HTTP client"
         );
     }
 }

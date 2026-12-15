@@ -20,5 +20,6 @@ pub mod config;
 pub mod http_body;
 pub mod private_fs;
 pub mod processor;
+pub mod session_store;
 pub mod synthesis;
 pub mod transcription;
