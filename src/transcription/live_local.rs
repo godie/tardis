@@ -67,7 +67,7 @@ use crate::audio::player::{CountingPlayer, CpalPlayer, Player};
 use crate::audio::volume::calculate_average_volume;
 use crate::private_fs;
 use crate::processor::build_processor;
-use crate::processor::processor::{ProcessMode, Processor};
+use crate::processor::processor::{Output, ProcessMode, Processor};
 use crate::synthesis::{AudioChunk, Speech, Synthesizer, build_synthesizer, chunk_duration_ms};
 use crate::transcription;
 use crate::transcription::LocalTranscriptionProvider;
@@ -94,6 +94,53 @@ pub fn format_live_utterance_filename(utterance_index: usize) -> String {
 /// Equal-to-threshold returns `false`.
 pub fn should_transcribe_chunk(volume: f32, threshold: f32) -> bool {
     activity::is_speech_like(volume, threshold)
+}
+
+/// May this processed output reach synthesis?
+///
+/// Respond mode fails closed. v1 has no host-approval step, so the
+/// configured mode decides, not the output's own label: a processor that
+/// mislabels or fails to block a respond reply still cannot speak it.
+/// Translate output follows the guard's verdict, where `blocked == None`
+/// means allowed.
+fn output_may_be_synthesized(mode: &ProcessMode, output: &Output) -> bool {
+    !matches!(mode, ProcessMode::Respond { .. }) && output.blocked.is_none()
+}
+
+/// Can this session make a sound?
+///
+/// A dry run and respond mode both stay silent: respond replies are
+/// screen-only until the host can approve one, so the player must not be
+/// opened and a missing output device cannot stop the session before the
+/// first transcript. Translate is the only mode that reaches the speakers.
+fn playback_can_occur(mode: &AppMode, dry_run: bool) -> bool {
+    // Translate is the only mode that reaches the speakers. Respond stays
+    // on screen until a host can approve a reply. Notes never plays.
+    !dry_run && matches!(mode, AppMode::Translate)
+}
+
+/// Synthesize an output only after the fail-closed gate allows it.
+///
+/// The runner calls this, and so do the tests: the gate and the
+/// synthesizer call it guards are then one unit, so reverting the gate
+/// fails a test instead of silently speaking a reply.
+fn synthesize_output(
+    mode: &ProcessMode,
+    output: &Output,
+    synthesizer: &dyn Synthesizer,
+    target_language: &str,
+) -> Result<Option<(Speech, AudioChunk)>> {
+    if !output_may_be_synthesized(mode, output) {
+        return Ok(None);
+    }
+    let speech = Speech {
+        text: output.text.clone(),
+        language: target_language.to_string(),
+    };
+    match synthesizer.synthesize(&speech)? {
+        Some(chunk) => Ok(Some((speech, chunk))),
+        None => Ok(None),
+    }
 }
 
 /// Format a readable status line containing the utterance index and a
@@ -181,17 +228,70 @@ fn process_mode_for(config: &AppRuntimeConfig) -> Option<ProcessMode> {
     }
 }
 
-/// Length of a readable WAV, in milliseconds. `hound`'s duration is the
-/// frame count, so one second of 16 kHz audio is 16_000, whatever the
-/// channel count.
-fn wav_duration_ms(path: &Path) -> Result<u64> {
+/// Sample rate and channel count `--file` accepts.
+///
+/// Live capture keeps the device rate. This path does not: it hands the
+/// file to the provider as-is. The offline speech WAVs this crate writes
+/// (`write_chunk_wav` in the notes tests, the mock synthesizer) are
+/// 16 kHz mono 16-bit PCM. Playback resampling
+/// ([`crate::synthesis::local_http::resample_linear`],
+/// `audio::player::adapt_chunk_to_device`) adapts TTS to an output
+/// device, not a transcription input, so a notes file is checked
+/// against that format instead of being converted.
+const NOTES_FILE_RATE_HZ: u32 = 16_000;
+const NOTES_FILE_CHANNELS: u16 = 1;
+
+/// Duration of a notes WAV, after rejecting anything that is not
+/// 16 kHz mono 16-bit PCM. The error names the file's rate and channel
+/// count next to the expected ones.
+fn notes_wav_duration_ms(path: &Path) -> Result<u64> {
     let reader = hound::WavReader::open(path)
         .with_context(|| format!("{} is not a readable WAV", path.display()))?;
-    let rate = reader.spec().sample_rate;
-    if rate == 0 {
-        anyhow::bail!("{} has a zero sample rate", path.display());
+    let spec = reader.spec();
+    if spec.sample_rate != NOTES_FILE_RATE_HZ
+        || spec.channels != NOTES_FILE_CHANNELS
+        || spec.bits_per_sample != crate::config::WAV_BITS_PER_SAMPLE
+        || spec.sample_format != hound::SampleFormat::Int
+    {
+        anyhow::bail!(
+            "{} is {} Hz, {} ch, {}-bit {:?}; --file expects {} Hz, {} ch, {}-bit int",
+            path.display(),
+            spec.sample_rate,
+            spec.channels,
+            spec.bits_per_sample,
+            spec.sample_format,
+            NOTES_FILE_RATE_HZ,
+            NOTES_FILE_CHANNELS,
+            crate::config::WAV_BITS_PER_SAMPLE,
+        );
     }
-    Ok(u64::from(reader.duration()) * 1_000 / u64::from(rate))
+    Ok(u64::from(reader.duration()) * 1_000 / u64::from(spec.sample_rate))
+}
+
+/// Whether this capture tick should leave the loop.
+///
+/// A stop flag and a finite window are both real exits. The flag used
+/// to disable the window, so a CLI that passed both would run until
+/// Ctrl-C and ignore its own timer.
+fn capture_window_ended(elapsed: Duration, window: Option<Duration>, stop_requested: bool) -> bool {
+    if stop_requested {
+        return true;
+    }
+    window.is_some_and(|limit| elapsed >= limit)
+}
+
+/// How a session that is ending should treat the open utterance.
+///
+/// Translate and respond drop it on an explicit stop so shutdown does
+/// not start another model request. Notes has no model request; the
+/// open audio is the note, so an interrupt flushes it the way the
+/// timer does.
+fn stop_cause_for(stop_requested: bool, transcript_only: bool) -> StopCause {
+    if stop_requested && !transcript_only {
+        StopCause::StopSignal
+    } else {
+        StopCause::TimerExpired
+    }
 }
 
 // ===== CPAL-driven runner ================================================
@@ -218,10 +318,9 @@ fn wav_duration_ms(path: &Path) -> Result<u64> {
 /// * `seconds` — total capture window, in seconds. `Some(n)`
 ///   means "exit after `n` seconds if no stop signal arrives
 ///   sooner." `None` means "run until `should_stop` is set."
-///   When `should_stop` is `Some`, the timer is bypassed (the
-///   existing CLI / Tauri contract) so a long-running Tauri
-///   session can pass `None` while a finite CLI smoke test
-///   passes `Some(10)`.
+///   A flag does not cancel the timer: the Tauri shell passes
+///   `None` and a flag, the CLI passes `Some(10)` and a Ctrl-C
+///   flag, and whichever comes first ends the session.
 /// * `should_stop` — optional shared stop flag. When `Some`,
 ///   the loop checks this flag each tick and exits cleanly
 ///   when it becomes `true`. When `None`, the loop exits via
@@ -277,7 +376,14 @@ where
     // dry-run, and notes players open nothing, so they leave it `None`.
     let mut player_label: Option<String> = None;
     let mut player: Box<dyn Player>;
-    if process_mode.is_some() {
+    if process_mode.is_none() {
+        println!("mode:    notes (transcript only; processor and synthesizer are not used)");
+        processor = None;
+        synthesizer = None;
+        // The capture loop still holds a player handle. Notes never calls
+        // it, and this one opens no device.
+        player = Box::new(CountingPlayer::new());
+    } else {
         println!("processor: {}", config.processor_provider);
         processor = Some(build_processor(&config.processor_provider)?);
         // The synthesizer is selected by the same dispatch the other stages
@@ -288,12 +394,14 @@ where
         println!("synthesizer: {}", config.synthesizer_provider);
         // The real player is CPAL glue and can fail on a machine with no
         // output device, so like every stage that can fail it is built
-        // before the session announces Listening.
-        player = if config.dry_run {
-            // A dry run decides and renders but never makes a sound: the
-            // counting sink keeps the event stream honest while the room
-            // stays silent.
-            println!("playback:  dry run (counted, silent)");
+        // before the session announces Listening. Respond and a dry run
+        // stay silent, so a missing output device cannot stop them.
+        player = if !playback_can_occur(&config.mode, config.dry_run) {
+            if config.dry_run {
+                println!("playback:  dry run (counted, silent)");
+            } else {
+                println!("output:    silent player (respond mode stays on screen)");
+            }
             Box::new(CountingPlayer::new())
         } else {
             match config.synthesizer_provider.as_str() {
@@ -301,8 +409,6 @@ where
                     let cpal_player =
                         CpalPlayer::new(&cpal::default_host(), config.player_device.as_deref())?;
                     player_label = Some(cpal_player.device_label().to_string());
-                    // The device rate is what the queue was resampled to; print
-                    // it because a voice mismatch would be invisible otherwise.
                     match config.player_device.as_deref() {
                         Some(device) => println!("player:    cpal output \"{device}\""),
                         None => println!("player:    cpal output (system default)"),
@@ -320,13 +426,6 @@ where
                 }
             }
         };
-    } else {
-        println!("mode:    notes (transcript only; processor and synthesizer are not used)");
-        processor = None;
-        synthesizer = None;
-        // The capture loop still holds a player handle. Notes never calls
-        // it, and this one opens no device.
-        player = Box::new(CountingPlayer::new());
     }
 
     // `None` in the config means "whatever the OS calls default"; a name that
@@ -420,7 +519,6 @@ where
     // Duration of one drained/captured frame batch, for the gate's tail.
     let captured_ms = chunk_size as u64 * 1_000 / (sample_rate as u64 * channels as u64);
     let target_lang = config.target_language.clone();
-    let has_stop_signal = should_stop.is_some();
 
     // Playback plumbing and the per-utterance stages are grouped so the loop
     // can flush an utterance both mid-session and at teardown without
@@ -452,21 +550,14 @@ where
     };
 
     loop {
-        // Exit conditions: either the timer expires (CLI mode) or
-        // the stop signal was set (Tauri mode). When `seconds` is
-        // `None`, the time path is skipped and only the stop signal
-        // can break the loop; when `should_stop` is `Some`, the
-        // time path is bypassed so a long-running Tauri session
-        // with both parameters exits exclusively on the stop flag.
-        if !has_stop_signal
-            && let Some(d) = total_duration
-            && start.elapsed() >= d
-        {
-            break;
-        }
-        if let Some(ref flag) = should_stop
-            && flag.load(Ordering::Relaxed)
-        {
+        // The timer and the stop flag are both exits. `None` for the
+        // window (the Tauri shell) means only the flag can end the
+        // session. A CLI window still ends on time when a Ctrl-C flag
+        // is also installed.
+        let stop_requested = should_stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if capture_window_ended(start.elapsed(), total_duration, stop_requested) {
             break;
         }
 
@@ -500,18 +591,21 @@ where
                     let _ = io::stdout().flush();
                 }
                 EndpointDecision::Utterance { frames } => {
-                    // Stop was pressed while this utterance was queued: do
-                    // not start another (possibly slow) model request after
-                    // cancellation. The audio is dropped, not flushed.
-                    if let Some(ref flag) = should_stop
-                        && flag.load(Ordering::Relaxed)
-                    {
+                    // Stop was pressed while this utterance was queued.
+                    // Translate and respond drop it: another model request
+                    // after cancellation would stall shutdown. Notes keeps
+                    // it and falls through, so the WAV is written before
+                    // the loop notices the flag and exits.
+                    let stop_requested = should_stop
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    if stop_requested && !transcript_only {
                         pending_samples.clear();
                         break;
                     }
                     utterance_index += 1;
                     let utterance = std::mem::take(&mut pending_samples);
-                    if stages.run(utterance_index, frames, &utterance, &mut speaker)? {
+                    if stages.run(utterance_index, frames, &utterance, Some(&mut speaker))? {
                         // Playback happened: the audio captured meanwhile was
                         // our own voice, so an open utterance cannot span it.
                         endpoint_state.reset();
@@ -522,30 +616,25 @@ where
         }
     }
 
-    // Capture can stop mid-utterance. A timer-driven end (CLI) flushes the
-    // last turn so it is not silently dropped; an explicit Stop drops it,
-    // because the user asked the session to end and a queued utterance
-    // would make shutdown wait for another full model timeout.
-    let stop_cause = if let Some(ref flag) = should_stop
-        && flag.load(Ordering::Relaxed)
-    {
-        StopCause::StopSignal
-    } else {
-        StopCause::TimerExpired
-    };
-    match stop_flush(
+    // Capture can stop mid-utterance. The timer flushes the last turn.
+    // An explicit stop drops it for translate and respond, so shutdown
+    // does not start another model request. Notes flushes instead: the
+    // buffered audio is the note, and the WAV is left in the output
+    // directory. Ctrl-C reaches this path only because the CLI turns
+    // SIGINT into `should_stop`; a raw interrupt kills the process
+    // before any of it runs.
+    let stop_requested = should_stop
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+    stop_live_session(
+        &stages,
+        Some(&mut speaker),
         &endpoint_state,
         &endpoint_config,
-        pending_samples.len(),
-        stop_cause,
-    ) {
-        StopFlush::Speak { frames } => {
-            utterance_index += 1;
-            let utterance = std::mem::take(&mut pending_samples);
-            stages.run(utterance_index, frames, &utterance, &mut speaker)?;
-        }
-        StopFlush::Drop => pending_samples.clear(),
-    }
+        &mut pending_samples,
+        &mut utterance_index,
+        stop_requested,
+    )?;
 
     // Counters out of the speaker first: it borrows the mic (and the
     // gate) for the whole session, and `drop(mic)` needs that borrow
@@ -554,15 +643,50 @@ where
     let spoken_ms = speaker.spoken_ms;
     drop(mic);
 
-    // Emit the final event: capture has stopped.
-    on_event(AppEvent::StatusChanged(AppStatus::Stopped));
     println!(
         "\nLive local transcription finished. {utterance_index} utterance(s) processed, {spoken} spoken ({spoken_ms} ms)."
     );
 
-    // Clean up the output directory if empty.
-    let _ = fs::remove_dir(output_dir);
+    Ok(())
+}
 
+/// Flush or drop the open utterance, emit `[status] stopped`, and drop
+/// an empty output directory unless this is notes mode.
+///
+/// Notes keeps every WAV `run` wrote. Deleting them after the transcript
+/// is what left `output/live_chunks` empty: notes finishes each utterance
+/// immediately, so the file is gone before the next tick, and a killed
+/// process never reaches this function to flush what was still buffered.
+fn stop_live_session<F>(
+    stages: &UtteranceStages<'_, F>,
+    speaker: Option<&mut Speaker<'_>>,
+    endpoint_state: &EndpointState,
+    endpoint_config: &EndpointConfig,
+    pending_samples: &mut Vec<f32>,
+    utterance_index: &mut usize,
+    stop_requested: bool,
+) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
+    let cause = stop_cause_for(stop_requested, stages.transcript_only);
+    match stop_flush(
+        endpoint_state,
+        endpoint_config,
+        pending_samples.len(),
+        cause,
+    ) {
+        StopFlush::Speak { frames } => {
+            *utterance_index += 1;
+            let utterance = std::mem::take(pending_samples);
+            stages.run(*utterance_index, frames, &utterance, speaker)?;
+        }
+        StopFlush::Drop => pending_samples.clear(),
+    }
+    (stages.on_event)(AppEvent::StatusChanged(AppStatus::Stopped));
+    if !stages.transcript_only {
+        let _ = fs::remove_dir(stages.output_dir);
+    }
     Ok(())
 }
 
@@ -668,7 +792,7 @@ where
         utterance_index: usize,
         frames: usize,
         samples: &[f32],
-        speaker: &mut Speaker<'_>,
+        speaker: Option<&mut Speaker<'_>>,
     ) -> Result<bool> {
         let filename = format_live_utterance_filename(utterance_index);
         let wav_path = self.output_dir.join(&filename);
@@ -692,16 +816,18 @@ where
         // The transcript and output events use the configured provider name
         // verbatim so the UI shows exactly what the user selected, and the
         // configured language pair (no hardcoded en/es).
-        let spoke = self.transcribe_process_and_speak(
-            utterance_index,
-            duration_ms,
-            &wav_path,
-            Some(speaker),
-        );
+        let spoke =
+            self.transcribe_process_and_speak(utterance_index, duration_ms, &wav_path, speaker);
 
         let _ = io::stdout().flush();
 
-        // Delete the temporary WAV whatever the provider did with it.
+        // Translate and respond only needed the WAV for the provider
+        // call, so it is deleted once the later stages have run. Notes
+        // keeps it: the file is the captured chunk, and deleting it is
+        // why a notes session left `output/live_chunks` empty.
+        if self.transcript_only {
+            return Ok(spoke);
+        }
         if let Err(e) = fs::remove_file(&wav_path) {
             eprintln!(
                 "{} warning: could not delete temp WAV {}: {e}",
@@ -753,24 +879,21 @@ where
                         // visible on screen.
                         (self.on_event)(build_output_event(utterance_index, &output));
 
-                        // A blocked reply (layer a suggestion or layer b
-                        // refusal) is shown and never synthesized. Return
-                        // false: no speaker time was consumed, so the
-                        // caller must keep listening.
-                        if output.blocked.is_some() {
-                            return false;
-                        }
-
-                        // The three-way contract, same split the
-                        // processor has: `Ok(None)` is deliberate
+                        // A blocked reply (layer a suggestion, layer b
+                        // refusal, or an unapproved respond answer) is
+                        // shown and never synthesized. Return false: no
+                        // speaker time was consumed, so the caller must
+                        // keep listening. The three-way contract, same
+                        // split the processor has: `Ok(None)` is deliberate
                         // silence (nothing to speak), `Err` is a real
                         // failure the user must see, never silence.
-                        let speech = Speech {
-                            text: output.text,
-                            language: self.target_language.to_string(),
-                        };
-                        match synthesizer.synthesize(&speech) {
-                            Ok(Some(chunk)) => {
+                        match synthesize_output(
+                            process_mode,
+                            &output,
+                            synthesizer,
+                            self.target_language,
+                        ) {
+                            Ok(Some((speech, chunk))) => {
                                 let duration_ms = chunk_duration_ms(&chunk);
                                 (self.on_event)(build_speech_event(
                                     utterance_index,
@@ -836,6 +959,38 @@ pub fn run_notes_file<F>(config: &AppRuntimeConfig, wav_path: &Path, on_event: F
 where
     F: Fn(AppEvent),
 {
+    run_notes_file_with_stop(config, wav_path, None, on_event)
+}
+
+/// [`run_notes_file`] plus the CLI stop flag.
+///
+/// `--file` blocks inside the provider. The flag is the same one the
+/// Ctrl-C handler sets. A stop before the provider call still ends in
+/// `[status] stopped`. A stop during the call is whatever the provider
+/// does with it; this function still emits `stopped` when the call returns.
+pub fn run_notes_file_with_stop<F>(
+    config: &AppRuntimeConfig,
+    wav_path: &Path,
+    should_stop: Option<Arc<AtomicBool>>,
+    on_event: F,
+) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
+    let provider = transcription::build_provider(&config.transcription_provider)?;
+    run_notes_file_with(config, wav_path, provider.as_ref(), should_stop, on_event)
+}
+
+fn run_notes_file_with<F>(
+    config: &AppRuntimeConfig,
+    wav_path: &Path,
+    provider: &dyn crate::transcription::LocalTranscriptionProvider,
+    should_stop: Option<Arc<AtomicBool>>,
+    on_event: F,
+) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
     if process_mode_for(config).is_some() {
         anyhow::bail!(
             "--file is the no-microphone path for --mode notes; drop --file or pass --mode notes"
@@ -844,16 +999,22 @@ where
     if !wav_path.is_file() {
         anyhow::bail!("no such WAV: {}", wav_path.display());
     }
-    let duration_ms = wav_duration_ms(wav_path)?;
-    let provider = transcription::build_provider(&config.transcription_provider)?;
+    let duration_ms = notes_wav_duration_ms(wav_path)?;
     println!("provider: {}", provider.name());
     println!("mode:    notes (transcript only; processor and synthesizer are not used)");
     println!("file:    {}", wav_path.display());
 
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
+    if should_stop
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        on_event(AppEvent::StatusChanged(AppStatus::Stopped));
+        return Ok(());
+    }
     let target_lang = config.target_language.clone();
     let stages = UtteranceStages {
-        provider: provider.as_ref(),
+        provider,
         provider_name: &config.transcription_provider,
         processor: None,
         process_mode: None,
@@ -908,6 +1069,8 @@ fn discard_blocked_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::processor::OutputKind;
+    use crate::synthesis::MockSynthesizer;
 
     // ---- format_live_utterance_filename --------------------------------
 
@@ -944,6 +1107,147 @@ mod tests {
     #[test]
     fn should_transcribe_above_threshold_returns_true() {
         assert!(should_transcribe_chunk(0.02_f32, 0.01_f32));
+    }
+
+    // ---- output_may_be_synthesized -------------------------------------
+
+    fn translate_mode() -> ProcessMode {
+        ProcessMode::Translate {
+            source_language: "es".to_string(),
+            target_language: "es".to_string(),
+        }
+    }
+
+    fn respond_mode() -> ProcessMode {
+        ProcessMode::Respond {
+            source_language: "es".to_string(),
+            target_language: "es".to_string(),
+            policy: crate::processor::RespondPolicy::default(),
+        }
+    }
+
+    fn output(kind: OutputKind, blocked: Option<crate::processor::BlockReason>) -> Output {
+        Output {
+            kind,
+            source_text: "hola".to_string(),
+            text: "hola".to_string(),
+            source_language: "es".to_string(),
+            target_language: "es".to_string(),
+            is_final: true,
+            blocked,
+        }
+    }
+
+    #[test]
+    fn unblocked_translate_output_may_be_synthesized() {
+        assert!(output_may_be_synthesized(
+            &translate_mode(),
+            &output(OutputKind::Translate, None)
+        ));
+    }
+
+    #[test]
+    fn blocked_translate_output_may_not_be_synthesized() {
+        assert!(!output_may_be_synthesized(
+            &translate_mode(),
+            &output(
+                OutputKind::Translate,
+                Some(crate::processor::BlockReason::Money)
+            )
+        ));
+    }
+
+    /// A processor that forgets its own block, or labels a respond reply as
+    /// a translation, must not get it onto the speakers either.
+    #[test]
+    fn respond_mode_may_never_reach_synthesis() {
+        assert!(!output_may_be_synthesized(
+            &respond_mode(),
+            &output(OutputKind::Respond, None)
+        ));
+        assert!(!output_may_be_synthesized(
+            &respond_mode(),
+            &output(
+                OutputKind::Respond,
+                Some(crate::processor::BlockReason::ApprovalRequired)
+            )
+        ));
+        assert!(!output_may_be_synthesized(
+            &respond_mode(),
+            &output(OutputKind::Translate, None)
+        ));
+    }
+
+    // ---- synthesize_output ---------------------------------------------
+
+    #[test]
+    fn an_allowed_translate_output_is_synthesized() {
+        let rendered = synthesize_output(
+            &translate_mode(),
+            &output(OutputKind::Translate, None),
+            &MockSynthesizer::new(),
+            "es",
+        )
+        .expect("the mock synthesizer never fails");
+        assert!(rendered.is_some());
+    }
+
+    #[test]
+    fn a_blocked_translate_output_is_not_synthesized() {
+        let rendered = synthesize_output(
+            &translate_mode(),
+            &output(
+                OutputKind::Translate,
+                Some(crate::processor::BlockReason::Money),
+            ),
+            &MockSynthesizer::new(),
+            "es",
+        )
+        .expect("the mock synthesizer never fails");
+        assert!(rendered.is_none());
+    }
+
+    /// The regression Qodo named: this drives the runner's own synthesis
+    /// call with an unblocked respond output, so reverting the gate to
+    /// `output.blocked.is_some()` makes this fail.
+    #[test]
+    fn an_unblocked_respond_output_is_not_synthesized() {
+        let rendered = synthesize_output(
+            &respond_mode(),
+            &output(OutputKind::Respond, None),
+            &MockSynthesizer::new(),
+            "es",
+        )
+        .expect("the mock synthesizer never fails");
+        assert!(rendered.is_none());
+    }
+
+    // ---- playback_can_occur --------------------------------------------
+
+    fn respond_app_mode() -> AppMode {
+        AppMode::Respond {
+            policy: crate::processor::RespondPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn translate_mode_opens_the_player_unless_dry_run() {
+        assert!(playback_can_occur(&AppMode::Translate, false));
+        assert!(!playback_can_occur(&AppMode::Translate, true));
+    }
+
+    /// Screen-only replies must not need an output device, even when the
+    /// user picked Piper.
+    #[test]
+    fn respond_mode_never_opens_the_player() {
+        assert!(!playback_can_occur(&respond_app_mode(), false));
+        assert!(!playback_can_occur(&respond_app_mode(), true));
+    }
+
+    #[test]
+    fn notes_mode_never_opens_the_player() {
+        assert!(!playback_can_occur(&AppMode::Notes, false));
+        assert!(!playback_can_occur(&AppMode::Notes, true));
     }
 
     // ---- live_utterance_status_message ----------------------------------
@@ -1102,7 +1406,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use crate::audio::chunk_recorder::write_chunk_wav;
-    use crate::processor::processor::{Output, OutputKind};
+    use crate::processor::processor::Output;
     use crate::transcription::mock_local::MockLocalProvider;
 
     /// Panics if notes mode reaches the process or synthesis stage.
@@ -1425,5 +1729,204 @@ mod tests {
         )
         .expect_err("missing file");
         assert!(err.to_string().contains("no such WAV"), "got: {err}");
+    }
+
+    #[test]
+    fn capture_window_honors_a_stop_flag_and_the_timer() {
+        let window = Duration::from_secs(10);
+        assert!(!capture_window_ended(
+            Duration::from_secs(1),
+            Some(window),
+            false
+        ));
+        assert!(capture_window_ended(
+            Duration::from_secs(10),
+            Some(window),
+            false
+        ));
+        // A Ctrl-C flag must not disable the window, and it must end
+        // the session before the window expires.
+        assert!(capture_window_ended(
+            Duration::from_secs(1),
+            Some(window),
+            true
+        ));
+        assert!(!capture_window_ended(Duration::from_secs(60), None, false));
+        assert!(capture_window_ended(Duration::from_secs(1), None, true));
+    }
+
+    #[test]
+    fn notes_interrupt_flushes_and_translate_interrupt_drops() {
+        assert_eq!(
+            stop_cause_for(true, true),
+            StopCause::TimerExpired,
+            "notes has no model call to cancel, so Ctrl-C flushes"
+        );
+        assert_eq!(stop_cause_for(false, true), StopCause::TimerExpired);
+        assert_eq!(
+            stop_cause_for(true, false),
+            StopCause::StopSignal,
+            "translate and respond still drop an explicit stop"
+        );
+        assert_eq!(stop_cause_for(false, false), StopCause::TimerExpired);
+    }
+
+    #[test]
+    fn notes_ctrl_c_keeps_the_captured_chunk_and_emits_stopped() {
+        // Fake input: one second of speech, the endpoint left open the
+        // way a Ctrl-C mid-utterance finds it. No microphone and no
+        // SIGINT. This is the shutdown the Ctrl-C flag reaches.
+        let dir = fresh_dir("ctrlc");
+        let provider = MockLocalProvider::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let stages = UtteranceStages {
+            provider: &provider,
+            provider_name: "mock-local",
+            processor: None,
+            process_mode: None,
+            synthesizer: None,
+            transcript_only: true,
+            audio_source: AudioSource::Mic,
+            on_event: &|event| events.lock().expect("events").push(event),
+            output_dir: &dir,
+            sample_rate: 16_000,
+            channels: 1,
+            chunk_duration_ms: 1_000,
+            target_language: "es",
+        };
+        let cfg = EndpointConfig {
+            chunk_duration_ms: 1_000,
+            hangover_ms: 400,
+            min_speech_ms: 200,
+            max_utterance_ms: 15_000,
+        };
+        let mut state = EndpointState::new();
+        assert_eq!(
+            endpoint::advance(&mut state, true, &cfg),
+            EndpointDecision::Continue
+        );
+        let mut pending = vec![0.2_f32; 16_000];
+        let mut index = 0;
+        stop_live_session(&stages, None, &state, &cfg, &mut pending, &mut index, true)
+            .expect("notes shutdown");
+
+        let events = events.lock().expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped))),
+            "Ctrl-C must emit [status] stopped, got: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AppEvent::Transcript(transcript) if transcript.text == "mock transcript for live_utterance_001.wav"
+        )));
+        let wav = dir.join("live_utterance_001.wav");
+        assert!(wav.is_file(), "the flushed chunk must stay on disk");
+        assert!(
+            std::fs::metadata(&wav).expect("wav metadata").len() > 0,
+            "the kept chunk must not be empty"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_file_accepts_16k_mono_and_rejects_other_rates_and_stereo() {
+        let dir = fresh_dir("wav-format");
+        let cases = [
+            ("ok-16k.wav", 16_000, 1u16, true),
+            ("rate-8k.wav", 8_000, 1, false),
+            ("rate-48k.wav", 48_000, 1, false),
+            ("stereo.wav", 16_000, 2, false),
+        ];
+        for (name, rate, channels, ok) in cases {
+            let path = dir.join(name);
+            let frames = rate as usize / 10;
+            let samples = vec![0.2_f32; frames * channels as usize];
+            write_chunk_wav(&path, &samples, channels, rate).expect("wav");
+            let result = run_notes_file(&notes_config(), &path, |_| {});
+            if ok {
+                assert!(result.is_ok(), "{name} must be accepted, got: {result:?}");
+            } else {
+                let err = result
+                    .expect_err("a non-16k-mono file must be rejected")
+                    .to_string();
+                assert!(
+                    err.contains(&rate.to_string()) && err.contains("16000"),
+                    "{name} must name the actual and expected rate, got: {err}"
+                );
+                assert!(
+                    err.contains(&format!("{channels} ch")) && err.contains("1 ch"),
+                    "{name} must name the actual and expected channels, got: {err}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stand-in for local-whisper: blocks in `transcribe` until the stop
+    /// flag flips, the way a Ctrl-C arrives during the HTTP call.
+    struct StoppingWhisper {
+        stop: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+    }
+
+    impl crate::transcription::LocalTranscriptionProvider for StoppingWhisper {
+        fn name(&self) -> &'static str {
+            "local-whisper"
+        }
+
+        fn transcribe(&self, _file_path: &str) -> Result<String> {
+            self.started.store(true, Ordering::SeqCst);
+            while !self.stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::bail!("interrupted by stop")
+        }
+    }
+
+    #[test]
+    fn stop_during_local_whisper_file_prints_stopped() {
+        let dir = fresh_dir("whisper-stop");
+        let wav = write_one_second_wav(&dir);
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let provider = StoppingWhisper {
+            stop: Arc::clone(&stop),
+            started: Arc::clone(&started),
+        };
+        let stop_for_ctrlc = Arc::clone(&stop);
+        let started_for_ctrlc = Arc::clone(&started);
+        thread::spawn(move || {
+            while !started_for_ctrlc.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            stop_for_ctrlc.store(true, Ordering::SeqCst);
+        });
+        let config = AppRuntimeConfig {
+            transcription_provider: "local-whisper".to_string(),
+            mode: AppMode::Notes,
+            ..notes_config()
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        run_notes_file_with(&config, &wav, &provider, Some(Arc::clone(&stop)), |event| {
+            events.lock().expect("events").push(event)
+        })
+        .expect("file run returns after stop");
+
+        assert!(
+            started.load(Ordering::SeqCst),
+            "stop must arrive during the whisper call"
+        );
+        let events = events.lock().expect("events");
+        let stopped = events
+            .iter()
+            .find(|event| matches!(event, AppEvent::StatusChanged(AppStatus::Stopped)))
+            .expect("a stopped status");
+        assert_eq!(
+            crate::app::events::format_app_event_for_console(stopped),
+            "[status] stopped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

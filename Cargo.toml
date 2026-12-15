@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 cpal = "0.18"
 anyhow = "1.0.102"
+ctrlc = "3.4"
 hound = "3.5"
 reqwest = { version = "0.13.4", features = ["blocking", "multipart", "json"] }
 serde = { version = "1.0.228", features = ["derive"] }

@@ -27,6 +27,8 @@
 // Module declarations now live in `src/lib.rs` so this binary and
 // the `tardis-ui-shell` desktop crate (`src-tauri`) share the same
 // audio + transcription + translation surface through one library.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use std::time::{Duration, Instant};
@@ -631,10 +633,15 @@ fn run_live_local_transcribe() -> Result<()> {
     // names the captured loopback must fail here, not echo on the first
     // utterance.
     validate_runtime_config(&config).map_err(|e| anyhow!("invalid session config: {e}"))?;
+    // One handler for the capture loop and for `--file`. The file path
+    // used to return before this was installed, so Ctrl-C during
+    // `--provider local-whisper` killed the process before `[status] stopped`.
+    let stop = install_ctrl_c_stop()?;
     if let Some(path) = wav_file {
-        return transcription::live_local::run_notes_file(
+        return transcription::live_local::run_notes_file_with_stop(
             &config,
             std::path::Path::new(&path),
+            Some(stop),
             print_live_event,
         );
     }
@@ -642,9 +649,24 @@ fn run_live_local_transcribe() -> Result<()> {
         config,
         std::path::Path::new(config::LIVE_CHUNKS_DIR),
         Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
-        None,
+        Some(stop),
         print_live_event,
     )
+}
+
+/// First Ctrl-C asks the session to stop. A second one exits if a provider
+/// call is stuck and the flag is already set. Shared by the live capture
+/// loop and `--file`, which can block inside local-whisper.
+fn install_ctrl_c_stop() -> Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_handler = Arc::clone(&stop);
+    ctrlc::set_handler(move || {
+        if stop_for_handler.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    })
+    .context("install the Ctrl-C handler for the live session")?;
+    Ok(stop)
 }
 
 /// Which `--mode` the CLI was asked for, before respond's host list is
