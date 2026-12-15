@@ -25,8 +25,9 @@ use crate::processor::processor::Output;
 /// * `is_final` — `true` for terminal outputs of a chunk.
 /// * `duration_ms` — length of the captured audio in milliseconds;
 ///   `0` when the flow is synthetic and no audio was captured.
-/// * `source` — capture device this line came from. The speaker is
-///   derived from it (`Mic` → `You`, `System` → `Remote`).
+/// * `source` — capture side this line came from (`Mic` or `System`).
+///   The speaker is derived from it (`Mic` → `You`, `System` → `Remote`).
+///   `Both` is a session mode and is rejected: an utterance cannot store it.
 pub fn build_transcript_event(
     chunk_index: usize,
     text: String,
@@ -42,7 +43,8 @@ pub fn build_transcript_event(
         is_final,
         duration_ms,
         source,
-        speaker: TranscriptSpeaker::from_audio_source(source),
+        speaker: TranscriptSpeaker::from_audio_source(source)
+            .expect("an utterance source is mic or system, not both"),
     })
 }
 

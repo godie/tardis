@@ -8,46 +8,30 @@
 //! not read the clock and does not apply a timezone. Hours are zero-padded
 //! to two digits and are not wrapped at 24.
 //!
-//! [`format_note_line`] is pure. [`NotesWriter`] takes a path from the
-//! caller, creates a missing parent through [`crate::private_fs`], and
-//! appends. A directory that already exists is left alone, so opening a
-//! file in `/tmp` does not try to restyle `/tmp`. The notes file itself
-//! is owner-only. An existing file is continued, not truncated. On open,
-//! a trailing fragment with no newline (a torn write) is dropped.
+//! [`format_note_line`] is pure. The speaker is [`TranscriptSpeaker`]:
+//! microphone audio is `You`, system audio is `Remote`.
+//!
+//! [`NotesWriter::create_session`] starts a new file named
+//! `notes-YYYYMMDD-HHMMSS.md` (UTC) in the directory the caller passes.
+//! A name that already exists gets `-2`, `-3`, and so on. It never
+//! truncates or appends to an existing session file. [`NotesWriter::open`]
+//! still continues one chosen path and drops a torn trailing line, which
+//! is how a crash in that same file is repaired.
+//!
+//! A directory that already exists is left alone, so opening a file in
+//! `/tmp` does not try to restyle `/tmp`. The notes file itself is
+//! owner-only.
 //!
 //! This is not [`crate::app::session_export`]. That module renders a
 //! finished session in one shot. A live notes file is one line at a time.
-//!
-//! Nothing here is wired into the live runner. Transcript events do not
-//! carry a speaker yet, so the caller passes [`NotesSpeaker`].
 
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::private_fs::{create_private_dir, open_private_append};
-
-/// Who spoke the utterance written into a notes line.
-///
-/// `You` is the local side and `Remote` is the other side. The caller maps
-/// a capture source onto this enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotesSpeaker {
-    /// The local participant.
-    You,
-    /// The other side of the conversation.
-    Remote,
-}
-
-impl std::fmt::Display for NotesSpeaker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::You => "You",
-            Self::Remote => "Remote",
-        })
-    }
-}
+use crate::app::events::TranscriptSpeaker;
+use crate::private_fs::{create_private_dir, open_private_append, open_private_create_new};
 
 /// Render one notes line, including the trailing newline.
 ///
@@ -55,13 +39,16 @@ impl std::fmt::Display for NotesSpeaker {
 /// one space, and surrounding whitespace is removed, so the result is
 /// always a single physical line. Blank text renders a line with an empty
 /// body; [`NotesWriter::append_utterance`] skips that case.
-pub fn format_note_line(elapsed: Duration, speaker: NotesSpeaker, text: &str) -> String {
+pub fn format_note_line(elapsed: Duration, speaker: TranscriptSpeaker, text: &str) -> String {
     let total = elapsed.as_secs();
     let hours = total / 3600;
     let minutes = (total % 3600) / 60;
     let seconds = total % 60;
     let body = note_body(text);
-    format!("[{hours:02}:{minutes:02}:{seconds:02}] [{speaker}]: {body}\n")
+    format!(
+        "[{hours:02}:{minutes:02}:{seconds:02}] [{}]: {body}\n",
+        speaker.as_label()
+    )
 }
 
 /// Append-only notes file.
@@ -98,6 +85,41 @@ impl NotesWriter {
         })
     }
 
+    /// Create a new session file under `dir`. Never opens an existing one.
+    ///
+    /// The name is `notes-YYYYMMDD-HHMMSS.md` from `started`, in UTC.
+    /// When that name is taken, the next free `notes-YYYYMMDD-HHMMSS-N.md`
+    /// (`N` from 2) is created. After 99 collisions the call fails.
+    pub fn create_session(dir: impl AsRef<Path>, started: SystemTime) -> io::Result<Self> {
+        let dir = dir.as_ref();
+        if !dir.is_dir() {
+            create_private_dir(dir).map_err(|err| annotate("create directory", dir, err))?;
+        }
+        let stamp = format_session_stamp(started);
+        for name in session_file_names(&stamp) {
+            let path = dir.join(name);
+            match open_private_create_new(&path) {
+                Ok(file) => {
+                    return Ok(Self { file, path });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(annotate("create", &path, err)),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "notes: no free session file for {stamp} in {}",
+                dir.display()
+            ),
+        ))
+    }
+
+    /// Path of the open file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Append one utterance and sync it to disk before returning.
     ///
     /// Whitespace-only `text` writes nothing and returns `Ok`. A failed
@@ -107,7 +129,7 @@ impl NotesWriter {
     pub fn append_utterance(
         &mut self,
         elapsed: Duration,
-        speaker: NotesSpeaker,
+        speaker: TranscriptSpeaker,
         text: &str,
     ) -> io::Result<()> {
         if text.trim().is_empty() {
@@ -188,6 +210,45 @@ fn drop_torn_tail(file: &mut File) -> io::Result<()> {
     Ok(())
 }
 
+/// `notes-YYYYMMDD-HHMMSS.md`, then `notes-YYYYMMDD-HHMMSS-2.md` upward.
+fn session_file_names(stamp: &str) -> impl Iterator<Item = String> {
+    let first = format!("notes-{stamp}.md");
+    let rest = (2..100_u32).map(move |n| format!("notes-{stamp}-{n}.md"));
+    std::iter::once(first).chain(rest)
+}
+
+/// UTC `YYYYMMDD-HHMMSS`. A clock before the Unix epoch formats as the epoch.
+fn format_session_stamp(started: SystemTime) -> String {
+    let secs = started
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hours = tod / 3_600;
+    let minutes = (tod % 3_600) / 60;
+    let seconds = tod % 60;
+    format!("{year:04}{month:02}{day:02}-{hours:02}{minutes:02}{seconds:02}")
+}
+
+/// Days since 1970-01-01 to a civil year, month, day. Howard Hinnant's algorithm.
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year as i32, month as u32, day as u32)
+}
+
 fn annotate(action: &str, path: &Path, err: io::Error) -> io::Error {
     let path = path.display();
     io::Error::new(err.kind(), format!("notes: {action} {path}: {err}"))
@@ -237,21 +298,36 @@ mod tests {
     #[test]
     fn format_note_line_uses_elapsed_time_and_speaker() {
         let cases = [
-            (0, NotesSpeaker::You, "hello", "[00:00:00] [You]: hello\n"),
-            (3, NotesSpeaker::Remote, "hi", "[00:00:03] [Remote]: hi\n"),
-            (59, NotesSpeaker::You, "a", "[00:00:59] [You]: a\n"),
-            (60, NotesSpeaker::You, "a", "[00:01:00] [You]: a\n"),
-            (3_599, NotesSpeaker::Remote, "a", "[00:59:59] [Remote]: a\n"),
-            (3_600, NotesSpeaker::You, "a", "[01:00:00] [You]: a\n"),
+            (
+                0,
+                TranscriptSpeaker::You,
+                "hello",
+                "[00:00:00] [You]: hello\n",
+            ),
+            (
+                3,
+                TranscriptSpeaker::Remote,
+                "hi",
+                "[00:00:03] [Remote]: hi\n",
+            ),
+            (59, TranscriptSpeaker::You, "a", "[00:00:59] [You]: a\n"),
+            (60, TranscriptSpeaker::You, "a", "[00:01:00] [You]: a\n"),
+            (
+                3_599,
+                TranscriptSpeaker::Remote,
+                "a",
+                "[00:59:59] [Remote]: a\n",
+            ),
+            (3_600, TranscriptSpeaker::You, "a", "[01:00:00] [You]: a\n"),
             (
                 25 * 3_600,
-                NotesSpeaker::Remote,
+                TranscriptSpeaker::Remote,
                 "a",
                 "[25:00:00] [Remote]: a\n",
             ),
             (
                 100 * 3_600 + 2,
-                NotesSpeaker::You,
+                TranscriptSpeaker::You,
                 "a",
                 "[100:00:02] [You]: a\n",
             ),
@@ -260,7 +336,7 @@ mod tests {
             assert_eq!(
                 format_note_line(Duration::from_secs(secs), speaker, text),
                 expected,
-                "elapsed {secs}s as {speaker}"
+                "elapsed {secs}s as {speaker:?}"
             );
         }
     }
@@ -268,11 +344,11 @@ mod tests {
     #[test]
     fn format_note_line_truncates_subseconds() {
         assert_eq!(
-            format_note_line(Duration::from_millis(999), NotesSpeaker::You, "a"),
+            format_note_line(Duration::from_millis(999), TranscriptSpeaker::You, "a"),
             "[00:00:00] [You]: a\n"
         );
         assert_eq!(
-            format_note_line(Duration::from_millis(1_999), NotesSpeaker::Remote, "a"),
+            format_note_line(Duration::from_millis(1_999), TranscriptSpeaker::Remote, "a"),
             "[00:00:01] [Remote]: a\n"
         );
     }
@@ -280,26 +356,30 @@ mod tests {
     #[test]
     fn format_note_line_folds_breaks_and_trims() {
         assert_eq!(
-            format_note_line(Duration::from_secs(1), NotesSpeaker::You, "  hello  "),
+            format_note_line(Duration::from_secs(1), TranscriptSpeaker::You, "  hello  "),
             "[00:00:01] [You]: hello\n"
         );
         assert_eq!(
-            format_note_line(Duration::from_secs(2), NotesSpeaker::Remote, "café\r\nmás"),
+            format_note_line(
+                Duration::from_secs(2),
+                TranscriptSpeaker::Remote,
+                "café\r\nmás"
+            ),
             "[00:00:02] [Remote]: café más\n"
         );
         assert_eq!(
-            format_note_line(Duration::from_secs(3), NotesSpeaker::You, "a\n\nb"),
+            format_note_line(Duration::from_secs(3), TranscriptSpeaker::You, "a\n\nb"),
             "[00:00:03] [You]: a b\n"
         );
         assert_eq!(
             format_note_line(
                 Duration::from_secs(4),
-                NotesSpeaker::You,
+                TranscriptSpeaker::You,
                 "he said \"hi\"\tand left"
             ),
             "[00:00:04] [You]: he said \"hi\"\tand left\n"
         );
-        let line = format_note_line(Duration::from_secs(5), NotesSpeaker::Remote, "a\nb\nc");
+        let line = format_note_line(Duration::from_secs(5), TranscriptSpeaker::Remote, "a\nb\nc");
         assert_eq!(line.matches('\n').count(), 1, "{line:?}");
     }
 
@@ -312,19 +392,19 @@ mod tests {
         let steps = [
             (
                 4_u64,
-                NotesSpeaker::You,
+                TranscriptSpeaker::You,
                 "Can we move the demo to Thursday?",
                 "[00:00:04] [You]: Can we move the demo to Thursday?\n",
             ),
             (
                 11,
-                NotesSpeaker::Remote,
+                TranscriptSpeaker::Remote,
                 "Thursday works.",
                 "[00:00:11] [Remote]: Thursday works.\n",
             ),
             (
                 3_600 + 2 * 60 + 3,
-                NotesSpeaker::You,
+                TranscriptSpeaker::You,
                 "Thanks, I'll update the notes.",
                 "[01:02:03] [You]: Thanks, I'll update the notes.\n",
             ),
@@ -350,13 +430,17 @@ mod tests {
         let mut writer = NotesWriter::open(&path).expect("open");
 
         writer
-            .append_utterance(Duration::from_secs(1), NotesSpeaker::You, "first\nsecond")
+            .append_utterance(
+                Duration::from_secs(1),
+                TranscriptSpeaker::You,
+                "first\nsecond",
+            )
             .expect("append");
         writer
-            .append_utterance(Duration::from_secs(2), NotesSpeaker::Remote, " \n\t")
+            .append_utterance(Duration::from_secs(2), TranscriptSpeaker::Remote, " \n\t")
             .expect("blank");
         writer
-            .append_utterance(Duration::from_secs(3), NotesSpeaker::Remote, "")
+            .append_utterance(Duration::from_secs(3), TranscriptSpeaker::Remote, "")
             .expect("empty");
 
         assert_eq!(read_notes(&path), "[00:00:01] [You]: first second\n");
@@ -371,14 +455,14 @@ mod tests {
         {
             let mut writer = NotesWriter::open(&path).expect("create");
             writer
-                .append_utterance(Duration::from_secs(1), NotesSpeaker::You, "one")
+                .append_utterance(Duration::from_secs(1), TranscriptSpeaker::You, "one")
                 .expect("first");
         }
         {
             let mut writer = NotesWriter::open(&path).expect("reopen");
             assert_eq!(read_notes(&path), "[00:00:01] [You]: one\n");
             writer
-                .append_utterance(Duration::from_secs(2), NotesSpeaker::Remote, "two")
+                .append_utterance(Duration::from_secs(2), TranscriptSpeaker::Remote, "two")
                 .expect("second");
         }
         assert_eq!(
@@ -396,7 +480,7 @@ mod tests {
         let mut writer = NotesWriter::open(&path).expect("open");
         assert_eq!(read_notes(&path), "[00:00:00] [You]: earlier\n");
         writer
-            .append_utterance(Duration::from_secs(2), NotesSpeaker::Remote, "later")
+            .append_utterance(Duration::from_secs(2), TranscriptSpeaker::Remote, "later")
             .expect("append");
         assert_eq!(
             read_notes(&path),
@@ -485,7 +569,7 @@ mod tests {
         let path = dir.join("notes.md");
         let mut writer = NotesWriter::open(&path).expect("open");
         writer
-            .append_utterance(Duration::from_secs(1), NotesSpeaker::You, "hi")
+            .append_utterance(Duration::from_secs(1), TranscriptSpeaker::You, "hi")
             .expect("append");
 
         let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
@@ -506,7 +590,7 @@ mod tests {
 
         let mut writer = NotesWriter::open(&path).expect("open");
         writer
-            .append_utterance(Duration::from_secs(1), NotesSpeaker::You, "hi")
+            .append_utterance(Duration::from_secs(1), TranscriptSpeaker::You, "hi")
             .expect("append");
 
         let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
@@ -527,10 +611,73 @@ mod tests {
         ));
         let mut writer = NotesWriter::open(&path).expect("open in temp");
         writer
-            .append_utterance(Duration::from_secs(4), NotesSpeaker::You, "hello")
+            .append_utterance(Duration::from_secs(4), TranscriptSpeaker::You, "hello")
             .expect("append");
         assert_eq!(read_notes(&path), "[00:00:04] [You]: hello\n");
         drop(writer);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn notes_speaker_type_is_gone() {
+        // Split so this file does not contain the banned identifier.
+        let banned = ["Notes", "Speaker"].concat();
+        let source = include_str!("notes.rs");
+        assert!(
+            !source.contains(&banned),
+            "notes lines use TranscriptSpeaker"
+        );
+    }
+
+    #[test]
+    fn session_stamp_is_utc_and_zero_padded() {
+        let cases = [
+            (0, "19700101-000000"),
+            (946_684_800, "20000101-000000"),
+            (1_797_352_923, "20261215-164203"),
+        ];
+        for (secs, stamp) in cases {
+            let started = UNIX_EPOCH + Duration::from_secs(secs);
+            assert_eq!(format_session_stamp(started), stamp, "secs {secs}");
+        }
+    }
+
+    #[test]
+    fn two_sessions_in_the_same_second_get_two_files_and_do_not_overwrite() {
+        let tmp = Tmp::new("two-sessions");
+        let started = UNIX_EPOCH + Duration::from_secs(1_797_352_923);
+        let mut first = NotesWriter::create_session(tmp.path(), started).expect("first");
+        let mut second = NotesWriter::create_session(tmp.path(), started).expect("second");
+
+        assert_ne!(first.path(), second.path());
+        assert_eq!(
+            first.path().file_name().and_then(|n| n.to_str()),
+            Some("notes-20261215-164203.md")
+        );
+        assert_eq!(
+            second.path().file_name().and_then(|n| n.to_str()),
+            Some("notes-20261215-164203-2.md")
+        );
+
+        first
+            .append_utterance(
+                Duration::from_secs(0),
+                TranscriptSpeaker::You,
+                "session one",
+            )
+            .expect("first line");
+        second
+            .append_utterance(
+                Duration::from_secs(1),
+                TranscriptSpeaker::Remote,
+                "session two",
+            )
+            .expect("second line");
+
+        assert_eq!(read_notes(first.path()), "[00:00:00] [You]: session one\n");
+        assert_eq!(
+            read_notes(second.path()),
+            "[00:00:01] [Remote]: session two\n"
+        );
     }
 }

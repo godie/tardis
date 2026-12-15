@@ -71,7 +71,9 @@ where
 /// `Mic` is the OS default (or `input_device`) microphone and stays the
 /// default for every `runtime.json` written before this field existed.
 /// `System` captures a loopback device on platforms that ship one; see
-/// `docs/system-audio.md`.
+/// `docs/system-audio.md`. `Both` opens the microphone and the loopback
+/// together. An utterance still records the side that produced it
+/// (`Mic` or `System`), never `Both`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioSource {
@@ -80,17 +82,21 @@ pub enum AudioSource {
     Mic,
     /// A system-audio loopback input (BlackHole on macOS).
     System,
+    /// Microphone and system audio in one session.
+    Both,
 }
 
 impl AudioSource {
-    /// Wire and console label: `"mic"` or `"system"`.
+    /// Wire and console label: `"mic"`, `"system"`, or `"both"`.
     ///
     /// Same spelling serde emits for this enum, so a transcript line
-    /// and a `runtime.json` name the source the same way.
+    /// and a `runtime.json` name the source the same way. A transcript
+    /// line uses `mic` or `system` only.
     pub fn as_label(self) -> &'static str {
         match self {
             Self::Mic => "mic",
             Self::System => "system",
+            Self::Both => "both",
         }
     }
 }
@@ -99,14 +105,15 @@ impl std::str::FromStr for AudioSource {
     type Err = String;
 
     /// Parse a CLI `--source` value. Case-insensitive and trimmed, because
-    /// it comes from a shell; an unknown value lists the two accepted names
+    /// it comes from a shell; an unknown value lists the accepted names
     /// so the typo is fixable from the error alone.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
             "mic" => Ok(Self::Mic),
             "system" => Ok(Self::System),
+            "both" => Ok(Self::Both),
             other => Err(format!(
-                "audio_source \"{other}\" is not supported; valid values are: mic, system"
+                "audio_source \"{other}\" is not supported; valid values are: mic, system, both"
             )),
         }
     }
@@ -197,9 +204,11 @@ pub struct AppRuntimeConfig {
     #[serde(default)]
     pub input_device: Option<String>,
     /// Which capture source the session opens: the microphone (`Mic`, the
-    /// legacy default) or a system-audio loopback (`System`). `serde`
-    /// defaults it to `Mic`, so every `runtime.json` written before this
-    /// field existed still loads on the microphone.
+    /// legacy default), a system-audio loopback (`System`), or both at
+    /// once (`Both`). `serde` defaults it to `Mic`, so every `runtime.json`
+    /// written before this field existed still loads on the microphone.
+    /// `input_device`, when set with `Both`, selects the microphone. The
+    /// loopback is the first system-audio device.
     #[serde(default)]
     pub audio_source: AudioSource,
 }
@@ -528,7 +537,7 @@ pub fn validate_runtime_config(config: &AppRuntimeConfig) -> Result<(), String> 
     // writing into the device being captured would feed the session its own
     // speech. `None` is allowed because the default output is normally a
     // speaker; the explicit case is the one worth rejecting.
-    if config.audio_source == AudioSource::System
+    if matches!(config.audio_source, AudioSource::System | AudioSource::Both)
         && let Some(device) = config.player_device.as_deref()
         && crate::audio::capture::is_system_audio_device_name(device)
     {
@@ -1410,7 +1419,7 @@ mod tests {
 
     #[test]
     fn audio_source_labels_match_the_json_names() {
-        for source in [AudioSource::Mic, AudioSource::System] {
+        for source in [AudioSource::Mic, AudioSource::System, AudioSource::Both] {
             let json = serde_json::to_string(&source).expect("source serializes");
             assert_eq!(json, format!("\"{}\"", source.as_label()));
         }
@@ -1423,6 +1432,8 @@ mod tests {
             "  SyStEm \t".parse::<AudioSource>().unwrap(),
             AudioSource::System
         );
+        assert_eq!("both".parse::<AudioSource>().unwrap(), AudioSource::Both);
+        assert_eq!(" Both ".parse::<AudioSource>().unwrap(), AudioSource::Both);
     }
 
     #[test]
@@ -1434,6 +1445,7 @@ mod tests {
             err.contains("system"),
             "error must list valid values: {err}"
         );
+        assert!(err.contains("both"), "error must list valid values: {err}");
     }
 
     #[test]
@@ -1460,6 +1472,19 @@ mod tests {
         assert!(json.contains(r#""audio_source":"system""#), "got: {json}");
         let back: AppRuntimeConfig = serde_json::from_str(&json).expect("round trip");
         assert_eq!(back.audio_source, AudioSource::System);
+        assert!(validate_runtime_config(&back).is_ok());
+    }
+
+    #[test]
+    fn both_audio_source_round_trips_through_json() {
+        let cfg = AppRuntimeConfig {
+            audio_source: AudioSource::Both,
+            ..AppRuntimeConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serializes");
+        assert!(json.contains(r#""audio_source":"both""#), "got: {json}");
+        let back: AppRuntimeConfig = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back.audio_source, AudioSource::Both);
         assert!(validate_runtime_config(&back).is_ok());
     }
 
@@ -1493,6 +1518,20 @@ mod tests {
                 "system source with a speaker target must validate"
             );
         }
+    }
+
+    #[test]
+    fn both_audio_source_rejects_the_loopback_as_its_player() {
+        let cfg = AppRuntimeConfig {
+            audio_source: AudioSource::Both,
+            player_device: Some("BlackHole 2ch".to_string()),
+            ..AppRuntimeConfig::default()
+        };
+        let err = validate_runtime_config(&cfg).unwrap_err();
+        assert!(
+            err.contains("distinct output"),
+            "both captures system audio, so the player must not be the loopback: {err}"
+        );
     }
 
     #[test]

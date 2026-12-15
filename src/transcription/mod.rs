@@ -46,7 +46,9 @@ use anyhow::Result;
 /// `.err().expect(...)` instead, whose Debug chain only sees the
 /// concrete error type (e.g. [`anyhow::Error`]).
 ///
-pub trait LocalTranscriptionProvider {
+/// `Send + Sync` so a capture session can hand the provider to one
+/// transcription thread. The provider itself stays synchronous.
+pub trait LocalTranscriptionProvider: Send + Sync {
     /// Stable identifier for diagnostics / logging. Examples:
     /// `"local-whisper"` (faster-whisper Docker) or `"whisper-cpp"`
     /// (binary). Used by future provider-selection flags.

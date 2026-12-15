@@ -84,6 +84,16 @@ pub fn open_private_append(path: &Path) -> io::Result<fs::File> {
     open_restricted(options, path)
 }
 
+/// Create `path` owner-only for reading and appending. Fails if it exists.
+///
+/// A new notes session uses this so it cannot append to a file a previous
+/// session already owns.
+pub fn open_private_create_new(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create_new(true);
+    open_restricted(options, path)
+}
+
 /// Apply the creation mode before the file exists, then tighten the handle
 /// for the case where the file already existed.
 fn open_restricted(options: fs::OpenOptions, path: &Path) -> io::Result<fs::File> {
