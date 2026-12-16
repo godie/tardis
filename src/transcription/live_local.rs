@@ -503,6 +503,11 @@ where
     if config.audio_source == AudioSource::Both {
         let mic = MicInput::start_with_device("live-local", config.input_device.as_deref())?;
         let system = SystemInput::start("live-local", None)?.into_mic();
+        if let Some(message) =
+            both_sides_share_one_device(mic.input().device_label(), system.input().device_label())
+        {
+            return Err(anyhow::anyhow!(message));
+        }
         if let Some(output) = player_label.as_deref()
             && labels_name_the_same_device(system.input().device_label(), output)
         {
@@ -1711,6 +1716,11 @@ where
             }
         };
 
+        let limit = SessionLimit {
+            started,
+            total_duration,
+            should_stop,
+        };
         let drive = |side: &mut SideCapture,
                      input: &MicInput,
                      chunk_size: usize,
@@ -1718,16 +1728,14 @@ where
                      channels: u16,
                      tx: &mpsc::Sender<TranscriptJob>|
          -> Result<()> {
-            while let Some(samples) = input.next_chunk(chunk_size) {
-                enqueue(side, &samples, sample_rate, channels, tx)?;
-            }
-            Ok(())
-        };
-
-        let limit = SessionLimit {
-            started,
-            total_duration,
-            should_stop,
+            // Checked before every pull. A source that always has another
+            // chunk would otherwise never return to the outer loop, so the
+            // timer and Stop would be ignored.
+            drain_side_until_session_ends(
+                || input.next_chunk(chunk_size),
+                &limit,
+                |samples| enqueue(side, samples, sample_rate, channels, tx),
+            )
         };
         let loop_result = (|| -> Result<()> {
             loop {
@@ -1846,6 +1854,40 @@ enum ChunkDrain {
     /// Stop pulling. Stop was pressed before a model request, and the
     /// outer check then ends the session.
     Stop,
+}
+
+/// Why `--source both` cannot open one device for both sides.
+///
+/// `None` means the labels name two devices. The message is the error a
+/// session returns when the microphone id is actually the loopback.
+fn both_sides_share_one_device(mic_label: &str, system_label: &str) -> Option<String> {
+    if labels_name_the_same_device(mic_label, system_label) {
+        Some(format!(
+            "microphone and system audio both use \"{}\"; --source both needs a microphone and a separate loopback, so point --input-device at the microphone",
+            mic_label.trim()
+        ))
+    } else {
+        None
+    }
+}
+
+/// Pull one capture side until it runs dry or the session ends.
+///
+/// The limit is read before every pull, same as
+/// [`drain_chunks_until_session_ends`]. A side whose buffer never returns
+/// `None` must still notice Stop and the capture timer.
+fn drain_side_until_session_ends(
+    mut next_chunk: impl FnMut() -> Option<Vec<f32>>,
+    limit: &SessionLimit<'_>,
+    mut on_chunk: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    while !limit.reached() {
+        let Some(samples) = next_chunk() else {
+            break;
+        };
+        on_chunk(&samples)?;
+    }
+    Ok(())
 }
 
 /// Pull chunks until the session limit or until `next_chunk` runs dry.
@@ -3194,5 +3236,39 @@ mod tests {
             pulls.load(Ordering::Relaxed) >= 2,
             "the never-draining source should have been pulled more than once"
         );
+    }
+
+    #[test]
+    fn side_drain_stops_before_the_next_pull() {
+        let stop = AtomicBool::new(false);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
+        let limit = SessionLimit {
+            started: Instant::now(),
+            total_duration: None,
+            should_stop: Some(&live_stop),
+        };
+        let mut pulls = 0_usize;
+        drain_side_until_session_ends(
+            || {
+                pulls += 1;
+                Some(vec![0.0; 4])
+            },
+            &limit,
+            |_| {
+                stop.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("drain");
+        assert_eq!(pulls, 1, "Stop must be noticed before the next pull");
+    }
+
+    #[test]
+    fn both_sides_must_name_two_devices() {
+        assert!(both_sides_share_one_device("BlackHole 2ch", "blackhole 2ch").is_some());
+        assert!(both_sides_share_one_device("MacBook Microphone", "BlackHole 2ch").is_none());
     }
 }
