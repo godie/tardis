@@ -1409,7 +1409,8 @@ mod tests {
                 true,
                 4_320,
                 tardis::app::config::AudioSource::Mic,
-            ),
+            )
+            .expect("the microphone is a capture side"),
             build_output_event(
                 1,
                 &Output {

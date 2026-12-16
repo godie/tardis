@@ -380,17 +380,20 @@ fn run_mock_voice_flow() -> Result<()> {
     let mut events: Vec<AppEvent> = Vec::with_capacity(3);
 
     // 1. Transcript (capture + transcribe).
-    events.push(build_transcript_event(
-        1,
-        transcript_text.to_string(),
-        config.transcription_provider.clone(),
-        true,
-        // Synthetic text: this flow never captured audio.
-        0,
-        // No capture device. The host microphone is the attribution a
-        // text-only flow has always had.
-        AudioSource::Mic,
-    ));
+    events.push(
+        build_transcript_event(
+            1,
+            transcript_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            // No capture device. The host microphone is the attribution a
+            // text-only flow has always had.
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
 
     // 2. Process (translate mode; `build_processor` dispatch).
     let output = processor
@@ -489,15 +492,18 @@ fn run_session_export_demo() -> Result<()> {
     let output = processor
         .process(second_text, &mode)?
         .ok_or_else(|| anyhow!("mock processor returned no output for a non-empty transcript"))?;
-    events.push(build_transcript_event(
-        2,
-        second_text.to_string(),
-        config.transcription_provider.clone(),
-        true,
-        // Synthetic text: this flow never captured audio.
-        0,
-        AudioSource::Mic,
-    ));
+    events.push(
+        build_transcript_event(
+            2,
+            second_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
     events.push(build_output_event(2, &output));
     events.extend(service.stop_listening());
 

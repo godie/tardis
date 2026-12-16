@@ -516,10 +516,9 @@ where
                  --device so the pipeline does not transcribe its own speech"
             ));
         }
-        let (notes_output, mut notes) = open_notes_after_devices(&config, chunk_dir)?;
         return run_dual_capture(DualCapture {
             config: &config,
-            output_dir: &notes_output,
+            output_dir: chunk_dir,
             seconds,
             should_stop: should_stop.as_ref(),
             on_event: &on_event,
@@ -529,7 +528,6 @@ where
             process_mode: process_mode.as_ref(),
             synthesizer: synthesizer.as_deref(),
             player: player.as_mut(),
-            notes: &mut notes,
             mic,
             system,
         });
@@ -564,8 +562,6 @@ where
              --device so the pipeline does not transcribe its own speech"
         ));
     }
-    let (notes_output, mut notes) = open_notes_after_devices(&config, chunk_dir)?;
-    let output_dir = notes_output.as_path();
     println!("config:  {}", mic.input().supported_label());
     let sample_rate = mic.sample_rate();
     let channels = mic.channels();
@@ -578,6 +574,8 @@ where
         "chunk:   {} ms ({chunk_size} samples, {sample_rate} Hz, {channels} ch)",
         config.chunk_duration_ms
     );
+    // The chunk size above is the last fallible device step before the
+    // stream starts. Notes files wait until `play` succeeds.
     // Endpointing is frame-counted, so report what the configured values
     // actually resolve to: a 400 ms hangover on 1 s windows closes after a
     // full window of silence, and the log should say so.
@@ -590,13 +588,15 @@ where
         config.max_utterance_ms,
         endpoint::frames_for_ms(config.max_utterance_ms, config.chunk_duration_ms),
     );
-    println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
         None => println!("duration: until stopped\n"),
     }
 
     mic.play()?;
+    let (notes_output, mut notes) = open_notes_after_devices(&config, chunk_dir)?;
+    let output_dir = notes_output.as_path();
+    println!("output:  {}/", output_dir.display());
 
     // Emit the first event: capture has started.
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
@@ -1038,14 +1038,23 @@ where
         ) {
             return false;
         }
-        (self.on_event)(build_transcript_event(
+        let event = match build_transcript_event(
             utterance_index,
             text.clone(),
             self.provider_name.to_string(),
             true,
             duration_ms,
             note.source,
-        ));
+        ) {
+            Ok(event) => event,
+            Err(message) => {
+                (self.on_event)(build_error_event(format!(
+                    "[utterance {utterance_index}] {message}"
+                )));
+                return false;
+            }
+        };
+        (self.on_event)(event);
 
         if self.transcript_only {
             return false;
@@ -1276,14 +1285,16 @@ where
                 if !record_notes_line(Some(&mut notes), elapsed, *source, &text, index, &on_event) {
                     continue;
                 }
-                on_event(build_transcript_event(
+                let event = build_transcript_event(
                     index,
                     text,
                     config.transcription_provider.clone(),
                     true,
                     duration_ms,
                     *source,
-                ));
+                )
+                .map_err(anyhow::Error::msg)?;
+                on_event(event);
             }
             Ok(None) => {}
             Err(err) if should_stop.is_some_and(LiveStop::requested) => {
@@ -1374,8 +1385,9 @@ where
 ///
 /// Translate and respond keep the caller's chunk directory and write no
 /// markdown. Notes creates `session-<millis>/` under that directory and
-/// the sibling markdown file. Call this only after device setup and the
-/// loopback echo check, so a rejected Start leaves neither behind.
+/// the sibling markdown file. Call this only after `play` succeeds, so a
+/// rejected Start leaves neither behind. If the markdown file cannot be
+/// created, the empty session directory is removed.
 fn open_notes_after_devices(
     config: &AppRuntimeConfig,
     chunk_dir: &Path,
@@ -1384,8 +1396,13 @@ fn open_notes_after_devices(
         return Ok((chunk_dir.to_path_buf(), None));
     }
     let session = notes_session_dir(chunk_dir)?;
-    let notes = open_notes_session(config, chunk_dir)?;
-    Ok((session, notes))
+    match open_notes_session(config, chunk_dir) {
+        Ok(notes) => Ok((session, notes)),
+        Err(err) => {
+            let _ = fs::remove_dir(&session);
+            Err(err)
+        }
+    }
 }
 
 fn open_notes_session(config: &AppRuntimeConfig, output_dir: &Path) -> Result<Option<NotesWriter>> {
@@ -1494,7 +1511,6 @@ struct DualCapture<'a, F> {
     process_mode: Option<&'a ProcessMode>,
     synthesizer: Option<&'a dyn Synthesizer>,
     player: &'a mut dyn Player,
-    notes: &'a mut Option<NotesWriter>,
     mic: MicInput,
     system: MicInput,
 }
@@ -1522,7 +1538,6 @@ where
         process_mode,
         synthesizer,
         player,
-        notes,
         mic,
         system,
     } = session;
@@ -1538,13 +1553,15 @@ where
         "chunk:   {} ms (mic {mic_chunk} samples @ {mic_rate} Hz, system {system_chunk} samples @ {system_rate} Hz)",
         config.chunk_duration_ms
     );
-    println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
         None => println!("duration: until stopped\n"),
     }
     mic.play()?;
     system.play()?;
+    let (notes_output, mut notes) = open_notes_after_devices(config, output_dir)?;
+    let output_dir = notes_output.as_path();
+    println!("output:  {}/", output_dir.display());
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
 
     let started = Instant::now();
@@ -2989,7 +3006,8 @@ mod tests {
                 .transcribe("side.wav", transcribe_stop(Some(&live_stop), true))
                 .expect("a notes flush transcribes")
                 .expect("the kept side has a transcript");
-            let event = build_transcript_event(1, text, "mock-local".into(), true, 1_000, source);
+            let event = build_transcript_event(1, text, "mock-local".into(), true, 1_000, source)
+                .expect("mic and system are sides");
             let AppEvent::Transcript(transcript) = event else {
                 panic!("expected a transcript");
             };
