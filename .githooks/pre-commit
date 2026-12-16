@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blocks commits that add or worsen a code smell. Enable once per clone:
+#   git config core.hooksPath .githooks
+exec smells check --policy quality-policy.json --staged --base HEAD --no-prompt
