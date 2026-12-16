@@ -282,6 +282,54 @@ test("a persisted both source is shown, saved, and sent on start", async ({ page
   );
 });
 
+test("a microphone id stays for both and is dropped for system", async ({ page }) => {
+  await installFakeBridge(page, {
+    ...DEFAULT_CONFIG,
+    audio_source: "mic",
+    input_device: "coreaudio:builtin",
+  });
+  await page.goto("/");
+  await page.waitForFunction(() => document.querySelector("#input-device").value === "coreaudio:builtin");
+  await page.waitForFunction(() =>
+    window.__tauriTest.calls.some((call) => call.command === "get_supported_processor_providers"),
+  );
+
+  // `both` uses the same id as the microphone. `system` rejects it.
+  await page.locator("#audio-source").selectOption("both");
+  await expect(page.locator("#input-device")).toHaveValue("coreaudio:builtin");
+  await page.locator("#audio-source").selectOption("system");
+  await expect(page.locator("#input-device")).toHaveValue("");
+  await expect(page.locator("#input-device-label")).toHaveText("System device");
+
+  const saves = await page.evaluate(() =>
+    window.__tauriTest.calls.filter((call) => call.command === "save_runtime_settings"),
+  );
+  const bothSave = saves.find((call) => call.args.config.audio_source === "both");
+  const systemSave = saves.filter((call) => call.args.config.audio_source === "system").at(-1);
+  expect(bothSave.args.config.input_device).toBe("coreaudio:builtin");
+  expect(systemSave.args.config.audio_source).toBe("system");
+  expect(systemSave.args.config.input_device).toBe(null);
+
+  await page.locator("#start-button").click();
+  const start = await findCall(page, "start_live_transcription");
+  expect(start.args.config.audio_source).toBe("system");
+  expect(start.args.config.input_device).toBe(null);
+
+  // A loopback id saved for system must not become the microphone for both.
+  await installFakeBridge(page, {
+    ...DEFAULT_CONFIG,
+    audio_source: "system",
+    input_device: "coreaudio:blackhole",
+  });
+  await page.goto("/");
+  await page.waitForFunction(
+    () => document.querySelector("#input-device").value === "coreaudio:blackhole",
+  );
+  await page.locator("#audio-source").selectOption("both");
+  await expect(page.locator("#input-device")).toHaveValue("");
+  await expect(page.locator("#input-device-label")).toHaveText("Microphone");
+});
+
 test("choosing both from the source select saves it and start sends it", async ({ page }) => {
   await openShell(page);
   await expect(page.locator("#audio-source")).toHaveValue("mic");

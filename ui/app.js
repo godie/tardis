@@ -322,6 +322,36 @@ function transcriptSpeakerLabel(speaker) {
   return speaker;
 }
 
+// `mic` and `both` both use `input_device` as the microphone. `system`
+// uses it as a loopback id, and a microphone id is rejected there.
+function sourceUsesMicrophone(source) {
+  return source === "mic" || source === "both";
+}
+
+// The source last applied to the device list. A user change that crosses
+// between a microphone source and `system` must not keep the old id:
+// `resolve_system` rejects a microphone, and `both` rejects a loopback
+// that is the same device as the first system input. The shell only has
+// `list_input_devices`, so it cannot tell those ids apart and drops the
+// selection instead of guessing.
+let appliedAudioSource = "mic";
+
+function rememberAudioSource() {
+  appliedAudioSource = selectedAudioSource();
+}
+
+function onAudioSourceChanged() {
+  const next = selectedAudioSource();
+  if (
+    inputDeviceSelect &&
+    sourceUsesMicrophone(appliedAudioSource) !== sourceUsesMicrophone(next)
+  ) {
+    inputDeviceSelect.value = "";
+  }
+  appliedAudioSource = next;
+  syncAudioSourceField();
+}
+
 // `input_device` is the microphone for `mic` and `both`, and the loopback
 // for `system`. With `both` the loopback is the first system-audio device;
 // the backend does not take a second id for it.
@@ -351,8 +381,9 @@ function syncAudioSourceField() {
 }
 
 if (audioSourceSelect) {
-  audioSourceSelect.addEventListener("change", syncAudioSourceField);
+  audioSourceSelect.addEventListener("change", onAudioSourceChanged);
   syncAudioSourceField();
+  rememberAudioSource();
 }
 
 // Notes drops the controls the runner does not read. Translate and respond
@@ -795,7 +826,10 @@ async function loadFromBackendSettings() {
 
   // Setting the select from the file does not fire `change`, so the
   // input label and the hint would otherwise stay on the microphone.
+  // Remember the loaded source too, or the next user change would be
+  // compared with the HTML default and drop a valid device id.
   syncAudioSourceField();
+  rememberAudioSource();
 
   try {
     const providers = await invoke("get_supported_transcription_providers");
