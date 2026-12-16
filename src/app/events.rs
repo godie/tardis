@@ -10,6 +10,7 @@
 //! Tests live in `#[cfg(test)] mod tests` per AGENTS.md
 //! conventions; the helpers here are pure (no I/O, no CPAL).
 
+use crate::app::config::AudioSource;
 use crate::processor::processor::{BlockReason, OutputKind};
 
 /// Coarse-grained lifecycle state of the app.
@@ -91,8 +92,12 @@ pub fn format_app_event_for_console(event: &AppEvent) -> String {
         }
         AppEvent::Transcript(t) => {
             format!(
-                "[chunk {}][transcript][provider={}] {}",
-                t.chunk_index, t.provider, t.text
+                "[chunk {}][transcript][provider={}][source={}][speaker={}] {}",
+                t.chunk_index,
+                t.provider,
+                t.source.as_label(),
+                t.speaker.as_label(),
+                t.text
             )
         }
         AppEvent::Output(o) => {
@@ -124,13 +129,56 @@ pub fn format_app_event_for_console(event: &AppEvent) -> String {
     }
 }
 
+/// Who spoke a transcript line.
+///
+/// `You` is the local microphone. `Remote` is system audio, the other
+/// side of a call. [`TranscriptSpeaker::as_label`] is the word a notes
+/// line prints. [`TranscriptSpeaker::from_audio_source`] maps a single
+/// capture side. `AudioSource::Both` is a session mode, not a side, and
+/// maps to nothing so an utterance cannot store it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum TranscriptSpeaker {
+    /// The local participant.
+    #[default]
+    You,
+    /// The far side.
+    Remote,
+}
+
+impl TranscriptSpeaker {
+    /// `"You"` or `"Remote"`, the same spelling serde writes.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::You => "You",
+            Self::Remote => "Remote",
+        }
+    }
+
+    /// Microphone audio is the host. System audio is the other party.
+    ///
+    /// `Both` is how a session captures, not which side spoke. Callers
+    /// pass the side that produced the samples.
+    pub fn from_audio_source(source: AudioSource) -> Option<Self> {
+        match source {
+            AudioSource::Mic => Some(Self::You),
+            AudioSource::System => Some(Self::Remote),
+            AudioSource::Both => None,
+        }
+    }
+}
+
 /// Per-chunk transcript event emitted after the active
 /// `Transcriber` produced a transcript.
 ///
 /// Today `AppService::run_mock_text_flow` synthesises one of
-/// these per non-empty call; tomorrow the live capture pipeline
-/// will emit one per detected chunk.
-#[derive(Debug, Clone, PartialEq)]
+/// these per non-empty call; the live capture pipeline emits one
+/// per detected utterance.
+///
+/// `source` and `speaker` default when a payload omits them: the
+/// microphone and `You`, the same default [`AudioSource`] already
+/// has. Live construction sets both from the capture source, so a
+/// system-audio line is `Remote` rather than the default.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppTranscriptEvent {
     /// 1-based chunk index inside the current capture window.
     /// Today fixed at `1` for synthetic flows.
@@ -153,6 +201,15 @@ pub struct AppTranscriptEvent {
     /// audio. The transcript history shows it so a reader can tell a
     /// clipped word from a full sentence.
     pub duration_ms: u64,
+    /// Capture device this line came from. Missing on an older
+    /// payload, which loads as [`AudioSource::Mic`].
+    #[serde(default)]
+    pub source: AudioSource,
+    /// Who spoke, derived from [`source`](Self::source) when the
+    /// event is built. Missing on an older payload, which loads as
+    /// [`TranscriptSpeaker::You`].
+    #[serde(default)]
+    pub speaker: TranscriptSpeaker,
 }
 
 /// Per-call output event emitted after a successful
@@ -235,6 +292,7 @@ pub enum AppEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::config::AudioSource;
 
     // ---- status_label / AppStatus::as_label ---------------------------
 
@@ -294,6 +352,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         };
         let b = AppTranscriptEvent {
             chunk_index: 1,
@@ -301,6 +361,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         };
         let c = AppTranscriptEvent {
             chunk_index: 1,
@@ -308,6 +370,8 @@ mod tests {
             provider: "local-whisper".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         };
         assert_eq!(a, b);
         assert_ne!(a, c);
@@ -365,6 +429,8 @@ mod tests {
             provider: "p".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         });
         let translation = AppEvent::Output(AppOutputEvent {
             chunk_index: 1,
@@ -395,6 +461,8 @@ mod tests {
             provider: "p".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         });
         assert_eq!(app_event_kind(&e), "transcript");
     }
@@ -442,6 +510,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         });
         let s = format_app_event_for_console(&e);
         assert!(
@@ -458,6 +528,8 @@ mod tests {
             provider: "local-whisper".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         });
         let s = format_app_event_for_console(&e);
         assert!(
@@ -474,6 +546,8 @@ mod tests {
             provider: "p".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         });
         let s = format_app_event_for_console(&e);
         assert!(
@@ -584,5 +658,98 @@ mod tests {
             s.contains("connection refused"),
             "error event should include message, got: {s}"
         );
+    }
+
+    // ---- source / speaker ---------------------------------------------
+
+    #[test]
+    fn mic_maps_to_you_and_system_maps_to_remote() {
+        assert_eq!(
+            TranscriptSpeaker::from_audio_source(AudioSource::Mic),
+            Some(TranscriptSpeaker::You)
+        );
+        assert_eq!(
+            TranscriptSpeaker::from_audio_source(AudioSource::System),
+            Some(TranscriptSpeaker::Remote)
+        );
+        assert_eq!(
+            TranscriptSpeaker::from_audio_source(AudioSource::Both),
+            None,
+            "a both session stores each side, not Both"
+        );
+    }
+
+    #[test]
+    fn speaker_label_matches_the_wire_form() {
+        for speaker in [TranscriptSpeaker::You, TranscriptSpeaker::Remote] {
+            let json = serde_json::to_string(&speaker).expect("speaker serializes");
+            assert_eq!(json, format!("\"{}\"", speaker.as_label()));
+        }
+    }
+
+    #[test]
+    fn format_transcript_event_includes_source_and_speaker() {
+        let e = AppEvent::Transcript(AppTranscriptEvent {
+            chunk_index: 1,
+            text: "hello".to_string(),
+            provider: "mock-local".to_string(),
+            is_final: true,
+            duration_ms: 1_000,
+            source: AudioSource::System,
+            speaker: TranscriptSpeaker::Remote,
+        });
+        let s = format_app_event_for_console(&e);
+        assert!(
+            s.contains("[source=system]"),
+            "transcript line should name the capture source, got: {s}"
+        );
+        assert!(
+            s.contains("[speaker=Remote]"),
+            "transcript line should name the speaker, got: {s}"
+        );
+    }
+
+    #[test]
+    fn transcript_event_round_trips_system_audio_as_remote() {
+        let event = AppTranscriptEvent {
+            chunk_index: 4,
+            text: "over there".to_string(),
+            provider: "mock-local".to_string(),
+            is_final: true,
+            duration_ms: 800,
+            source: AudioSource::System,
+            speaker: TranscriptSpeaker::Remote,
+        };
+        let json = serde_json::to_string(&event).expect("serializes");
+        assert!(json.contains(r#""source":"system""#), "{json}");
+        assert!(json.contains(r#""speaker":"Remote""#), "{json}");
+        let back: AppTranscriptEvent = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, event);
+    }
+
+    #[test]
+    fn transcript_event_without_source_or_speaker_defaults_to_the_host() {
+        // A payload from before attribution existed. Both fields load as
+        // the microphone / You, which is what that session captured.
+        let old = r#"{"chunk_index":1,"text":"hello","provider":"mock-local","is_final":true,"duration_ms":1200}"#;
+        let event: AppTranscriptEvent = serde_json::from_str(old).expect("old payload");
+        assert_eq!(event.chunk_index, 1);
+        assert_eq!(event.text, "hello");
+        assert_eq!(event.provider, "mock-local");
+        assert!(event.is_final);
+        assert_eq!(event.duration_ms, 1_200);
+        assert_eq!(event.source, AudioSource::Mic);
+        assert_eq!(event.speaker, TranscriptSpeaker::You);
+    }
+
+    #[test]
+    fn transcript_event_keeps_a_source_when_the_speaker_field_is_absent() {
+        // Defaults are independent. Live construction always sets both;
+        // a hand-edited payload that names only the source does not
+        // recompute the speaker.
+        let json = r#"{"chunk_index":1,"text":"hello","provider":"mock-local","is_final":true,"duration_ms":1200,"source":"system"}"#;
+        let event: AppTranscriptEvent = serde_json::from_str(json).expect("partial payload");
+        assert_eq!(event.source, AudioSource::System);
+        assert_eq!(event.speaker, TranscriptSpeaker::You);
     }
 }

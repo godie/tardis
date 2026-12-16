@@ -13,7 +13,7 @@
 //!   cargo run -- mock-transcribe-file <path> -> read a saved WAV from disk, run MockTranscriber on it
 //!   cargo run -- mock-translate        -> 10 s of mic, mock transcript + mock translation per chunk (en -> es)
 //!   cargo run -- local-transcribe-file [--provider <name>] <path> -> send a WAV file to a LocalTranscriptionProvider (default local-whisper)
-//!   cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] -> utterance-by-utterance live transcription (defaults: mock-local, mock, mock, mic, translate). `--mode notes` transcribes and stops. `--file` runs that path on one WAV and does not open a microphone.
+//!   cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system|both] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] [--remote-file <wav>] -> utterance-by-utterance live transcription (defaults: mock-local, mock, mock, mic, translate). `--mode notes` transcribes and stops, writing one notes file per session. `--file` runs that path on one WAV and does not open a microphone. `--source both` captures the microphone and system audio; with `--file` and `--remote-file` it does that from two WAVs and does not open a device.
 //!   cargo run -- say-text "<text>"  -> speak one line through the local Piper TTS server + the real output device (needs Docker + a sound device)
 //!   cargo run -- llm-translate-text "<text>"                 -> one real LLM round-trip, no mic (needs the LLM server)
 //!   cargo run -- settings-default                           -> print the default AppRuntimeConfig as pretty JSON
@@ -21,23 +21,26 @@
 //!   cargo run -- app-mock-flow                              -> exercise the mock AppService flow end-to-end (no mic, no Docker)
 //!   cargo run -- mock-voice-flow                            -> full five-stage mock loop: transcript -> translation -> speech -> play (no mic, no Docker, no TTS)
 //!   cargo run -- utterance-test                             -> feed a synthetic frame pattern through the endpointing state machine (no mic)
+//!   cargo run -- session-export-demo                        -> run a mock session, then export it as JSON + text under the per-user data dir
 //!
 //! Only the `mic` mode runs forever; everything else exits on its own.
 
 // Module declarations now live in `src/lib.rs` so this binary and
 // the `tardis-ui-shell` desktop crate (`src-tauri`) share the same
 // audio + transcription + translation surface through one library.
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tardis::{
     app::{
         config::{AppMode, AppRuntimeConfig, AudioSource, validate_runtime_config},
-        events::{AppEvent, format_app_event_for_console, status_label},
+        events::{AppEvent, AppStatus, format_app_event_for_console, status_label},
         live_events::{build_output_event, build_speech_event, build_transcript_event},
         service::AppService,
+        session::{TranscriptSession, apply_app_event_to_session, create_session},
         settings_store,
     },
     audio,
@@ -45,6 +48,7 @@ use tardis::{
     config, processor,
     processor::processor::ProcessMode,
     processor::{DEFAULT_PROCESSOR_NAME, build_processor},
+    session_store,
     synthesis::{MockSynthesizer, Speech, Synthesizer, chunk_duration_ms},
     transcription,
 };
@@ -53,6 +57,9 @@ use anyhow::{Context, Result, anyhow};
 use cpal::traits::StreamTrait;
 
 fn main() -> Result<()> {
+    if let Some(result) = transcription::whisper_worker::maybe_run() {
+        return result;
+    }
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         None | Some("devices") => run_devices(),
@@ -70,6 +77,7 @@ fn main() -> Result<()> {
         Some("llm-translate-text") => run_llm_translate_text(),
         Some("app-mock-flow") => run_app_mock_flow(),
         Some("mock-voice-flow") => run_mock_voice_flow(),
+        Some("session-export-demo") => run_session_export_demo(),
         Some("utterance-test") => {
             audio::endpoint::run_utterance_test();
             Ok(())
@@ -79,7 +87,7 @@ fn main() -> Result<()> {
         Some(other) => {
             eprintln!("Unknown mode: {other}");
             eprintln!(
-                "Usage: cargo run [-- devices [--output] [--source mic|system] | -- mic | -- mic-5s | -- record-5s | -- chunk-test | -- mock-transcribe | -- save-chunks-test | -- mock-transcribe-file <path> | -- mock-translate | -- local-transcribe-file [--provider <name>] <path> | -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] | -- say-text \"<text>\" | -- llm-translate-text \"<text>\" | -- app-mock-flow | -- mock-voice-flow | -- utterance-test | -- settings-default | -- settings-validate <path>]"
+                "Usage: cargo run [-- devices [--output] [--source mic|system] | -- mic | -- mic-5s | -- record-5s | -- chunk-test | -- mock-transcribe | -- save-chunks-test | -- mock-transcribe-file <path> | -- mock-translate | -- local-transcribe-file [--provider <name>] <path> | -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system|both] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] [--remote-file <wav>] | -- say-text \"<text>\" | -- llm-translate-text \"<text>\" | -- app-mock-flow | -- mock-voice-flow | -- utterance-test | -- session-export-demo | -- settings-default | -- settings-validate <path>]"
             );
             std::process::exit(2);
         }
@@ -120,9 +128,10 @@ fn run_devices() -> Result<()> {
         i += 1;
     }
 
-    if output_only && audio_source == AudioSource::System {
+    if output_only && matches!(audio_source, AudioSource::System | AudioSource::Both) {
         return Err(anyhow!(
-            "--output lists playback devices; --source system lists capture devices. Pick one."
+            "--output lists playback devices; --source {} lists capture devices. Pick one.",
+            audio_source.as_label()
         ));
     }
     if output_only {
@@ -133,6 +142,9 @@ fn run_devices() -> Result<()> {
     match audio_source {
         AudioSource::Mic => audio::devices::print_device_info(&host),
         AudioSource::System => audio::devices::print_system_devices(&host),
+        AudioSource::Both => Err(anyhow!(
+            "--source both captures the microphone and system audio together; devices lists one source. Pass mic or system."
+        )),
     }
 }
 
@@ -228,16 +240,18 @@ fn run_settings_default() -> Result<()> {
 /// - `0` — file loaded and validated successfully. The
 ///   resolved values are printed so the operator can confirm
 ///   which provider / language pair the file pins.
-/// - `1` — any error (invalid JSON, validation failure, FS
-///   I/O other than "file not found"). The original
+/// - `1` — the path is missing, or the file failed to parse,
+///   failed validation, or hit another I/O error. The original
 ///   `SettingsStoreError` is preserved in the error output so
-///   the operator can tell parse errors from out-of-bounds
-///   threshold errors without re-running the command.
+///   the operator can tell a missing file from a parse error
+///   or an out-of-bounds threshold without re-running the
+///   command.
 ///
-/// Mirrors the validation the Tauri shell's
-/// `load_runtime_settings` command runs, so a config that
-/// passes here will also be accepted by the UI on next
-/// launch.
+/// A file that passes here is one the Tauri shell's
+/// `load_runtime_settings` command will accept on next launch.
+/// That command still returns the default config when its own
+/// settings file is absent. This command reports a missing path
+/// as an error.
 fn run_settings_validate() -> Result<()> {
     let path = std::env::args().nth(2).ok_or_else(|| {
         anyhow!(
@@ -246,7 +260,7 @@ fn run_settings_validate() -> Result<()> {
         )
     })?;
     let path_buf = std::path::PathBuf::from(&path);
-    match settings_store::load_from_path_or_default(&path_buf) {
+    match settings_store::load_from_path(&path_buf) {
         Ok(cfg) => {
             println!("valid: {path}");
             println!("transcription_provider: {}", cfg.transcription_provider);
@@ -366,14 +380,20 @@ fn run_mock_voice_flow() -> Result<()> {
     let mut events: Vec<AppEvent> = Vec::with_capacity(3);
 
     // 1. Transcript (capture + transcribe).
-    events.push(build_transcript_event(
-        1,
-        transcript_text.to_string(),
-        config.transcription_provider.clone(),
-        true,
-        // Synthetic text: this flow never captured audio.
-        0,
-    ));
+    events.push(
+        build_transcript_event(
+            1,
+            transcript_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            // No capture device. The host microphone is the attribution a
+            // text-only flow has always had.
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
 
     // 2. Process (translate mode; `build_processor` dispatch).
     let output = processor
@@ -429,6 +449,166 @@ fn run_mock_voice_flow() -> Result<()> {
     );
     println!("\n=== done ===");
     Ok(())
+}
+
+/// CLI smoke surface for the session export.
+///
+/// Runs a mock session through [`AppService`] plus the same event builders
+/// the live runner uses, folds every event into a
+/// [`TranscriptSession`] via [`apply_app_event_to_session`], and exports
+/// the finished session once at close. The JSON and text files go under
+/// the OS per-user data directory (`session_export_dir`), never the repo
+/// working directory; see issue #77 for the location policy.
+///
+/// Folding is incremental, like the future Tauri export buttons will be:
+/// the aggregation sink is kept current while the session runs, and the
+/// render + write happen at the moment the export is asked for (here,
+/// after `stopped`).
+///
+/// No microphone, no Docker, no network. The JSON is read back and
+/// deserialized before the summary prints, so the round trip the ticket
+/// asks for is proven by the command itself.
+fn run_session_export_demo() -> Result<()> {
+    println!("=== session-export-demo (mock session -> JSON + text export) ===\n");
+
+    let config = AppRuntimeConfig::default();
+    let mut service = AppService::new(config.clone())
+        .map_err(|e| anyhow!("AppService::new with default config failed: {e}"))?;
+
+    let mut events = service.start_listening_mock();
+    // Chunk 1: the service's synthetic flow (transcript + output).
+    events.extend(service.run_mock_text_flow("mock transcript: speech detected"));
+
+    // Chunk 2: the service pins its synthetic flow to chunk 1, so a second
+    // chunk is built from the same builders the live runner uses. That
+    // gives the export more than one entry without inventing a new
+    // pipeline.
+    let second_text = "the demo folds events as the session runs";
+    let processor = build_processor(DEFAULT_PROCESSOR_NAME)?;
+    let mode = ProcessMode::Translate {
+        source_language: config.source_language.clone(),
+        target_language: config.target_language.clone(),
+    };
+    let output = processor
+        .process(second_text, &mode)?
+        .ok_or_else(|| anyhow!("mock processor returned no output for a non-empty transcript"))?;
+    events.push(
+        build_transcript_event(
+            2,
+            second_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
+    events.push(build_output_event(2, &output));
+    events.extend(service.stop_listening());
+
+    let mut session = create_session(
+        "demo".to_string(),
+        config.transcription_provider.clone(),
+        config.source_language.clone(),
+        config.target_language.clone(),
+        timestamp_label(),
+    );
+    for event in &events {
+        apply_app_event_to_session(&mut session, event);
+        if let AppEvent::StatusChanged(AppStatus::Stopped) = event {
+            session.ended_at = Some(timestamp_label());
+        }
+    }
+
+    let export_dir = session_store::session_export_dir(&platform_data_dir()?);
+    let paths = session_store::export_session(&session, &export_dir)?;
+
+    let json = std::fs::read_to_string(&paths.json)
+        .with_context(|| format!("could not read back {}", paths.json.display()))?;
+    let parsed: TranscriptSession = serde_json::from_str(&json)
+        .with_context(|| format!("exported JSON at {} does not parse", paths.json.display()))?;
+    if parsed != session {
+        anyhow::bail!("exported JSON does not round-trip back to the session");
+    }
+
+    println!("\n=== summary ===");
+    println!("entries:    {}", session.entries.len());
+    println!("json:       {}", paths.json.display());
+    println!("text:       {}", paths.text.display());
+    println!("round trip: ok");
+    println!("\n=== done ===");
+    Ok(())
+}
+
+/// OS per-user data directory the session exports live under.
+///
+/// Mirrors the audit line from issue #77: a session artefact never lands
+/// in the repository working directory. The Tauri shell asks
+/// `tauri::Manager::path()`; the CLI reads the platform's standard
+/// variable instead of adding a platform crate for one path.
+fn platform_data_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(require_env(
+            "HOME",
+            "HOME is not set; cannot resolve the per-user data directory",
+        )?
+        .join("Library")
+        .join("Application Support"))
+    }
+    #[cfg(windows)]
+    {
+        require_env(
+            "APPDATA",
+            "APPDATA is not set; cannot resolve the per-user data directory",
+        )
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        linux_data_dir_from(xdg_data_home, home).ok_or_else(|| {
+            anyhow!(
+                "neither XDG_DATA_HOME nor HOME is an absolute path; \
+                 cannot resolve the per-user data directory"
+            )
+        })
+    }
+}
+
+/// Pick the Linux data directory from the values already read from the
+/// environment.
+///
+/// A relative value is ignored. XDG says a relative `XDG_DATA_HOME` is
+/// invalid, and honoring one would put the export under the working
+/// directory. Pure, so the guard is testable without touching the process
+/// environment.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn linux_data_dir_from(xdg_data_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    xdg_data_home.filter(|path| path.is_absolute()).or_else(|| {
+        home.filter(|path| path.is_absolute())
+            .map(|home| home.join(".local").join("share"))
+    })
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn require_env(name: &str, message: &str) -> Result<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| anyhow!("{message}"))
+}
+
+/// Caller-supplied timestamp for the session metadata block.
+///
+/// Epoch seconds keep the model free of a date/time dependency; the
+/// export struct documents the field as an opaque caller string.
+fn timestamp_label() -> String {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => format!("unix:{}", elapsed.as_secs()),
+        Err(_) => "unix:0".to_string(),
+    }
 }
 
 fn print_step(name: &str) {
@@ -514,8 +694,10 @@ fn run_mock_translate() -> Result<()> {
 /// to speak replies through the local Piper TTS server and the real
 /// output device, optionally `--device <substring>` to pick it.
 /// `--mode notes` transcribes each utterance and stops: no processor,
-/// no synthesizer, no playback. `--file <wav>` runs that notes path on
-/// one file and does not open a capture device.
+/// no synthesizer, no playback. Each notes session writes a new file
+/// under `output/notes`. `--file <wav>` runs that notes path on one
+/// file and does not open a capture device. `--source both` with
+/// `--file` and `--remote-file` writes both sides from WAVs.
 ///
 /// The CLI builds the [`AppRuntimeConfig`] itself and calls the
 /// canonical driver, the same one the Tauri shell uses.
@@ -538,6 +720,7 @@ fn run_live_local_transcribe() -> Result<()> {
     let mut requested_mode = RequestedMode::Translate;
     let mut dry_run = false;
     let mut wav_file: Option<String> = None;
+    let mut remote_file: Option<String> = None;
     let mut source_was_set = false;
 
     // [0] = binary path, [1] = "live-local-transcribe"; start at [2].
@@ -560,6 +743,12 @@ fn run_live_local_transcribe() -> Result<()> {
             player_device = Some(value.trim().to_string());
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--mode", "notes")? {
             requested_mode = parse_requested_mode(&value)?;
+        } else if let Some(value) = flag_value(arg, &args, &mut i, "--remote-file", "<wav>")? {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(anyhow!("--remote-file requires a WAV path"));
+            }
+            remote_file = Some(trimmed.to_string());
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--file", "<wav>")? {
             let trimmed = value.trim();
             if trimmed.is_empty() {
@@ -572,7 +761,7 @@ fn run_live_local_transcribe() -> Result<()> {
             dry_run = true;
         } else {
             return Err(anyhow!(
-                "unexpected argument: {arg}\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--device <output device>] [--mode translate|respond|notes] [--host <name>] [--dry-run] [--file <wav>]"
+                "unexpected argument: {arg}\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system|both] [--input-device <id>] [--device <output device>] [--mode translate|respond|notes] [--host <name>] [--dry-run] [--file <wav>] [--remote-file <wav>]"
             ));
         }
         i += 1;
@@ -590,10 +779,26 @@ fn run_live_local_transcribe() -> Result<()> {
             "--file is the no-microphone path for --mode notes; drop --file or pass --mode notes"
         ));
     }
-    if wav_file.is_some() && (source_was_set || input_device.is_some()) {
+    if remote_file.is_some() && wav_file.is_none() {
         return Err(anyhow!(
-            "--file reads one WAV and does not open a capture device; drop --source and --input-device"
+            "--remote-file needs --file for the microphone side"
         ));
+    }
+    if remote_file.is_some() && audio_source != AudioSource::Both {
+        return Err(anyhow!("--remote-file is only for --source both"));
+    }
+    if remote_file.is_some() && !matches!(requested_mode, RequestedMode::Notes) {
+        return Err(anyhow!(
+            "--remote-file is the no-device path for --mode notes"
+        ));
+    }
+    if let Err(message) = reject_capture_flags_on_a_file_run(
+        wav_file.is_some(),
+        remote_file.is_some(),
+        source_was_set,
+        input_device.is_some(),
+    ) {
+        return Err(anyhow!(message));
     }
     let mode = match requested_mode {
         RequestedMode::Respond => AppMode::Respond {
@@ -630,18 +835,53 @@ fn run_live_local_transcribe() -> Result<()> {
     // names the captured loopback must fail here, not echo on the first
     // utterance.
     validate_runtime_config(&config).map_err(|e| anyhow!("invalid session config: {e}"))?;
+    // One handler for the capture loop and for `--file`. The file path
+    // used to return before this was installed, so Ctrl-C during
+    // `--provider local-whisper` killed the process before `[status] stopped`.
+    let stop = install_ctrl_c_stop()?;
+    let worker_exe = std::env::current_exe()
+        .context("locate this executable so Stop can cancel a Whisper request")?;
+    let live_stop = transcription::LiveStop {
+        signal: &stop,
+        worker_exe: &worker_exe,
+    };
+    let notes_dir = std::path::Path::new(config::NOTES_DIR);
+    if let (Some(mic_path), Some(remote_path)) = (wav_file.as_deref(), remote_file.as_deref()) {
+        return transcription::live_local::run_notes_files_with_stop(
+            &config,
+            notes_dir,
+            &[
+                (std::path::Path::new(mic_path), AudioSource::Mic),
+                (std::path::Path::new(remote_path), AudioSource::System),
+            ],
+            Some(&live_stop),
+            print_live_event,
+        )
+        .map(|_| ());
+    }
     if let Some(path) = wav_file {
-        return transcription::live_local::run_notes_file(
+        return transcription::live_local::run_notes_file_with_stop(
             &config,
             std::path::Path::new(&path),
+            notes_dir,
+            Some(&live_stop),
             print_live_event,
-        );
+        )
+        .map(|_| ());
     }
-    // SIGINT is not the Tauri stop flag. Without a handler the process
-    // dies inside the capture sleep, so the runner never emits
-    // `[status] stopped` or flushes the open utterance. The first
-    // Ctrl-C requests that shutdown; a second one still kills the
-    // process if a provider call is stuck.
+    transcription::live_local::run_live_local_transcription_with_config_and_events(
+        config,
+        std::path::Path::new(config::LIVE_CHUNKS_DIR),
+        Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
+        Some(live_stop),
+        print_live_event,
+    )
+}
+
+/// First Ctrl-C asks the session to stop. A second one exits if a provider
+/// call is stuck and the flag is already set. Shared by the live capture
+/// loop and `--file`, which can block inside local-whisper.
+fn install_ctrl_c_stop() -> Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_handler = Arc::clone(&stop);
     ctrlc::set_handler(move || {
@@ -650,13 +890,7 @@ fn run_live_local_transcribe() -> Result<()> {
         }
     })
     .context("install the Ctrl-C handler for the live session")?;
-    transcription::live_local::run_live_local_transcription_with_config_and_events(
-        config,
-        std::path::Path::new(config::LIVE_CHUNKS_DIR),
-        Some(config::DEFAULT_PIPELINE_TEST_SECONDS),
-        Some(stop),
-        print_live_event,
-    )
+    Ok(stop)
 }
 
 /// Which `--mode` the CLI was asked for, before respond's host list is
@@ -796,20 +1030,43 @@ fn run_local_transcribe_file() -> Result<()> {
     println!("provider: {}", provider.name());
     println!("transcribing...\n");
 
-    match provider.transcribe(&path) {
-        Ok(text) => {
+    match provider.transcribe(&path, None) {
+        Ok(Some(text)) => {
             println!("transcript:");
             println!("{}", text);
             Ok(())
         }
+        Ok(None) => Err(anyhow!("transcription cancelled without a stop signal")),
         Err(e) => Err(e),
     }
+}
+
+// ===== Unit tests ========================================================
+
+/// `--file` never opens a capture device, including the two-WAV both path.
+/// A single file also rejects `--source`, because that path has one side.
+fn reject_capture_flags_on_a_file_run(
+    has_wav: bool,
+    has_remote: bool,
+    source_was_set: bool,
+    has_input_device: bool,
+) -> Result<(), &'static str> {
+    if has_wav && !has_remote && (source_was_set || has_input_device) {
+        return Err(
+            "--file reads one WAV and does not open a capture device; drop --source and --input-device",
+        );
+    }
+    if has_wav && has_input_device {
+        return Err("--file does not open a capture device; drop --input-device");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::RequestedMode;
     use super::parse_requested_mode;
+    use super::reject_capture_flags_on_a_file_run;
 
     #[test]
     fn parse_requested_mode_accepts_notes() {
@@ -824,6 +1081,21 @@ mod tests {
     }
 
     #[test]
+    fn two_file_notes_rejects_an_input_device() {
+        let err = reject_capture_flags_on_a_file_run(true, true, true, true).unwrap_err();
+        assert!(err.contains("--input-device"), "got: {err}");
+        assert!(reject_capture_flags_on_a_file_run(true, true, true, false).is_ok());
+    }
+
+    #[test]
+    fn one_file_notes_rejects_source_and_input_device() {
+        let err = reject_capture_flags_on_a_file_run(true, false, false, true).unwrap_err();
+        assert!(err.contains("--input-device"), "got: {err}");
+        let err = reject_capture_flags_on_a_file_run(true, false, true, false).unwrap_err();
+        assert!(err.contains("--source"), "got: {err}");
+    }
+
+    #[test]
     fn parse_requested_mode_lists_the_three_names() {
         let err = parse_requested_mode("interrogate").unwrap_err();
         let msg = err.to_string();
@@ -831,5 +1103,42 @@ mod tests {
         assert!(msg.contains("translate"), "got: {msg}");
         assert!(msg.contains("respond"), "got: {msg}");
         assert!(msg.contains("notes"), "got: {msg}");
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
+mod linux_data_dir_tests {
+    use super::*;
+
+    #[test]
+    fn linux_data_dir_prefers_an_absolute_xdg_dir() {
+        assert_eq!(
+            linux_data_dir_from(
+                Some(PathBuf::from("/xdg/data")),
+                Some(PathBuf::from("/home/person"))
+            ),
+            Some(PathBuf::from("/xdg/data"))
+        );
+    }
+
+    #[test]
+    fn linux_data_dir_ignores_a_relative_xdg_dir() {
+        // A relative XDG_DATA_HOME is invalid per XDG and would point into
+        // the working directory, so it must not win.
+        assert_eq!(
+            linux_data_dir_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/person"))
+            ),
+            Some(PathBuf::from("/home/person/.local/share"))
+        );
+    }
+
+    #[test]
+    fn linux_data_dir_refuses_two_relative_values() {
+        assert_eq!(
+            linux_data_dir_from(Some(PathBuf::from("relative")), Some(PathBuf::from("home"))),
+            None
+        );
     }
 }

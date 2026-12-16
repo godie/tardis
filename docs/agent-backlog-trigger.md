@@ -12,9 +12,14 @@ gh issue label ready-for-agent
   -> launchd fires scripts/agent-backlog-pickup.sh every 1800 s
      -> claims the lowest-numbered labeled ticket (ready-for-agent -> agent-wip)
      -> opencode run --auto: ticket + AGENTS.md rules -> branch -> matrix -> PR
-     -> qodo review capped at 2 fix rounds, dispositions documented
+     -> PR labeled ready-for-agent-review (scripts/agent-pr-review.sh comments later)
      -> exit non-zero: agent-wip -> agent-stuck, human comment on the ticket
 ```
+
+The review cap is three rounds because PR #57 reached it: rounds 2 and 3
+re-raised findings that were already fixed, so the loop stopped at the cap
+with a full disposition table. The number a run obeys is the one in
+`scripts/agent-backlog-pickup.sh`; this page repeats it.
 
 Guarantees, in order of importance:
 
@@ -59,10 +64,9 @@ Read the ticket and both rule files before touching code · branch off
 `origin/master` (never commit / force-push to master) · implement only
 what the ticket names · validation matrix with counts in the PR body ·
 PR with `Closes #N` (never closes the ticket directly unless merged) ·
-review loop on the PR's comments until the latest review shows zero
-unresolved findings, capped at 3 rounds with the dispositions
-documented, then stop with a specific blocker comment instead of
-inventing scope · leave no mess behind.
+label the PR `ready-for-agent-review` and stop (no review polling; the
+review agent comments on its own tick) · stop with a specific blocker
+comment instead of inventing scope · leave no mess behind.
 
 ## Removing the trigger
 
