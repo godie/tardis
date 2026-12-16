@@ -1,30 +1,25 @@
 #!/bin/bash
-# PR review tick: one open PR labeled ready-for-agent-review whose head SHA has not
-# been reviewed yet gets an open-code-review-delegate pass by a headless
+# PR review tick: one open PR labeled ready-for-agent-review gets an open-code-review-delegate pass by a headless
 # opencode session, posted as ONE comment-only review under the gh
 # account (godie). Never approves, requests changes, merges or pushes.
-# Re-review after a push: SHA changes, so it is picked up again while the label stays.
+# The label is a one-shot request: removed after the run (ok or failed), so
+# nothing is re-reviewed until someone adds it again.
 # ponytail: one PR per tick.
 set -u
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RUN_DIR="${REPO_DIR}/output/agent-runs"
-STATE="${RUN_DIR}/pr-review-state"      # lines: <pr>:<sha>
 LOCK="${RUN_DIR}/pr-review-lock"
 log() { echo "$(date -u '+%FT%TZ') pr-review: $*"; }
 [ "${1:-}" = "--help" ] && { echo "usage: agent-pr-review.sh [--help]"; exit 0; }
 export PATH="/opt/npm/bin:$PATH"
 [ -r /run/instabox/secrets/env ] && . /run/instabox/secrets/env
-mkdir -p "${RUN_DIR}"; touch "${STATE}"; cd "${REPO_DIR}" || exit 1
+mkdir -p "${RUN_DIR}"; cd "${REPO_DIR}" || exit 1
 mkdir "${LOCK}" 2>/dev/null || { log "previous review active, skipping"; exit 0; }
 trap 'rm -rf "${LOCK}"' EXIT
 
-row="$(gh pr list --state open --label ready-for-agent-review --json number,headRefName,headRefOid,baseRefName,isDraft \
-  -q '.[] | select(.isDraft|not) | [.number,.headRefName,.headRefOid,.baseRefName]|@tsv' | sort -n |
-  while IFS=$'\t' read -r n br sha base; do
-    grep -qx "${n}:${sha}" "${STATE}" && continue
-    printf '%s\t%s\t%s\n' "$n" "$sha" "$base"; break
-  done)"
-[ -z "${row}" ] && { log "nothing new to review, idle exit"; exit 0; }
+row="$(gh pr list --state open --label ready-for-agent-review --limit 100 --json number,headRefOid,baseRefName,isDraft \
+  -q '[.[] | select(.isDraft|not)] | sort_by(.number) | .[0] // empty | [.number,.headRefOid,.baseRefName]|@tsv')"
+[ -z "${row}" ] && { log "nothing to review, idle exit"; exit 0; }
 IFS=$'\t' read -r pr sha base <<<"${row}"
 
 wt="${RUN_DIR}/review-wt-${pr}"
@@ -42,6 +37,10 @@ out="$(cd "${wt}" && opencode run --auto --title "tar-pr-${pr}-review" \
 status=$?
 printf '%s\n' "${out}" > "${RUN_DIR}/pr-${pr}-review-$(date -u +%Y%m%dT%H%M%SZ).log"
 git worktree remove --force "${wt}" 2>/dev/null
-if [ "${status}" -eq 0 ]; then echo "${pr}:${sha}" >> "${STATE}"; log "PR #${pr} reviewed"
-else log "PR #${pr} review failed (exit ${status}); will retry next tick"; fi
+gh pr edit "${pr}" --remove-label ready-for-agent-review >/dev/null || log "could not remove the label from #${pr}"
+if [ "${status}" -eq 0 ]; then log "PR #${pr} reviewed"
+else
+  log "PR #${pr} review failed (exit ${status})"
+  gh pr comment "${pr}" --body "Review agent failed (exit ${status}). Re-add \`ready-for-agent-review\` to retry." >/dev/null
+fi
 exit 0
