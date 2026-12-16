@@ -14,8 +14,8 @@
 //! same [`events::AppEvent`] values in [`live_events`], and the Tauri shell
 //! maps them to serializable payloads in [`ui_events`]. [`settings_store`]
 //! persists [`config::AppRuntimeConfig`] to the OS config dir. [`notes`]
-//! appends a Markdown transcript one utterance at a time; the caller
-//! supplies the path.
+//! creates one Markdown file per session and appends a line per utterance;
+//! the caller supplies the directory.
 //!
 //! The layer holds **no** CPAL stream, no Docker conduit, and no HTTP
 //! client: audio devices and providers are injected by the CLI and

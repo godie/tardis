@@ -260,7 +260,8 @@ mod tests {
             is_final: true,
             duration_ms: 500,
             source: AudioSource::System,
-            speaker: TranscriptSpeaker::from_audio_source(AudioSource::System),
+            speaker: TranscriptSpeaker::from_audio_source(AudioSource::System)
+                .expect("system audio is Remote"),
         });
         let ui = app_event_to_ui_event(&e);
         assert_eq!(ui.source.as_deref(), Some("system"));

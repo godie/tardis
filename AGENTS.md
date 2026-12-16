@@ -145,7 +145,7 @@ These take a path from the caller and touch the filesystem:
 - `settings_store` reads and writes the settings file with an atomic
   write-then-rename.
 - `session_store` writes a finished session export.
-- `notes` appends one Markdown line per utterance and flushes it.
+- `notes` creates one Markdown file per session and appends one line per utterance, flushing each line.
 
 `history` only formats JSONL records. The Tauri crate owns that file.
 

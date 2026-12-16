@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tardis::app::config::{AppMode, AppRuntimeConfig};
+use tardis::app::config::{AppMode, AppRuntimeConfig, AudioSource};
 use tardis::app::events::{AppEvent, AppStatus, format_app_event_for_console};
 use tardis::audio::chunk_recorder::write_chunk_wav;
 use tardis::transcription::LiveStop;
@@ -72,9 +72,16 @@ fn stop_during_a_hanging_whisper_returns_promptly() {
         worker_exe: Path::new(env!("CARGO_BIN_EXE_tardis")),
     };
     let started = Instant::now();
-    run_notes_file_with(&config, &wav, &client, Some(&live_stop), |event| {
-        events.lock().expect("events").push(event);
-    })
+    run_notes_file_with(
+        &config,
+        &dir,
+        &[(wav.as_path(), AudioSource::Mic)],
+        &client,
+        Some(&live_stop),
+        |event| {
+            events.lock().expect("events").push(event);
+        },
+    )
     .expect("file run returns when stop is set");
     let elapsed = started.elapsed();
     release.store(true, Ordering::SeqCst);

@@ -133,8 +133,9 @@ pub fn format_app_event_for_console(event: &AppEvent) -> String {
 ///
 /// `You` is the local microphone. `Remote` is system audio, the other
 /// side of a call. [`TranscriptSpeaker::as_label`] is the word a notes
-/// line prints. [`TranscriptSpeaker::from_audio_source`] is exhaustive
-/// on today's sources, so a new capture source has to name its own arm.
+/// line prints. [`TranscriptSpeaker::from_audio_source`] maps a single
+/// capture side. `AudioSource::Both` is a session mode, not a side, and
+/// maps to nothing so an utterance cannot store it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum TranscriptSpeaker {
     /// The local participant.
@@ -154,10 +155,14 @@ impl TranscriptSpeaker {
     }
 
     /// Microphone audio is the host. System audio is the other party.
-    pub fn from_audio_source(source: AudioSource) -> Self {
+    ///
+    /// `Both` is how a session captures, not which side spoke. Callers
+    /// pass the side that produced the samples.
+    pub fn from_audio_source(source: AudioSource) -> Option<Self> {
         match source {
-            AudioSource::Mic => Self::You,
-            AudioSource::System => Self::Remote,
+            AudioSource::Mic => Some(Self::You),
+            AudioSource::System => Some(Self::Remote),
+            AudioSource::Both => None,
         }
     }
 }
@@ -661,11 +666,16 @@ mod tests {
     fn mic_maps_to_you_and_system_maps_to_remote() {
         assert_eq!(
             TranscriptSpeaker::from_audio_source(AudioSource::Mic),
-            TranscriptSpeaker::You
+            Some(TranscriptSpeaker::You)
         );
         assert_eq!(
             TranscriptSpeaker::from_audio_source(AudioSource::System),
-            TranscriptSpeaker::Remote
+            Some(TranscriptSpeaker::Remote)
+        );
+        assert_eq!(
+            TranscriptSpeaker::from_audio_source(AudioSource::Both),
+            None,
+            "a both session stores each side, not Both"
         );
     }
 

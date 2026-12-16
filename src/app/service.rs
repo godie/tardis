@@ -159,7 +159,8 @@ impl AppService {
             is_final: true,
             duration_ms: 0,
             source,
-            speaker: TranscriptSpeaker::from_audio_source(source),
+            speaker: TranscriptSpeaker::from_audio_source(source)
+                .expect("synthetic text is attributed to the microphone"),
         };
         events.push(self.state.apply_transcript(transcript_event));
 

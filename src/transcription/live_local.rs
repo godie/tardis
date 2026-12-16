@@ -40,19 +40,22 @@
 //! module so they can be unit-tested without touching CPAL, Docker, or
 //! filesystem I/O.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
 use crate::app::config::{AppMode, AppRuntimeConfig, AudioSource};
-use crate::app::events::{AppEvent, AppStatus};
+use crate::app::events::{AppEvent, AppStatus, TranscriptSpeaker};
 use crate::app::live_events::{
     build_error_event, build_output_event, build_speech_event, build_transcript_event,
 };
+use crate::app::notes::NotesWriter;
 use crate::audio::activity;
 use crate::audio::capture::{
     MicInput, SYSTEM_AUDIO_UNSUPPORTED, SystemInput, labels_name_the_same_device,
@@ -293,6 +296,22 @@ fn notes_session_dir(parent: &Path) -> Result<PathBuf> {
     )
 }
 
+/// Stop flag to hand a provider.
+///
+/// Notes that is already stopped transcribes without the flag, so a
+/// flush of a kept utterance still returns text. Translate and respond,
+/// and a notes request that is still running, keep the flag so an
+/// in-flight call can be cancelled.
+fn transcribe_stop<'a>(
+    should_stop: Option<&'a LiveStop<'a>>,
+    transcript_only: bool,
+) -> Option<&'a LiveStop<'a>> {
+    match should_stop {
+        Some(stop) if transcript_only && LiveStop::requested(stop) => None,
+        other => other,
+    }
+}
+
 /// Whether this capture tick should leave the loop.
 ///
 /// A stop flag and a finite window are both real exits. The flag used
@@ -309,6 +328,26 @@ fn stop_cause_for(stop_requested: bool, transcript_only: bool) -> StopCause {
         StopCause::StopSignal
     } else {
         StopCause::TimerExpired
+    }
+}
+
+/// Translate and respond drop a transcript that arrives after Stop, so
+/// shutdown does not start another model request. Notes keeps it.
+fn drop_transcript_after_stop(transcript_only: bool, stop_requested: bool) -> bool {
+    !transcript_only && stop_requested
+}
+
+/// Delete a translate/respond utterance WAV. Notes keeps the file.
+fn release_utterance_wav(keep: bool, path: &Path, index: usize) {
+    if keep {
+        return;
+    }
+    if let Err(err) = fs::remove_file(path) {
+        eprintln!(
+            "{} warning: could not delete temp WAV {}: {err}",
+            live_utterance_status_message(index, "cleanup"),
+            path.display(),
+        );
     }
 }
 
@@ -369,7 +408,9 @@ where
     // Windows system-source request with Piper must fail with the capture
     // error, not with "no output device", and it must not build stages it
     // can never use.
-    if config.audio_source == AudioSource::System && !system_audio_supported() {
+    if matches!(config.audio_source, AudioSource::System | AudioSource::Both)
+        && !system_audio_supported()
+    {
         return Err(anyhow::anyhow!(SYSTEM_AUDIO_UNSUPPORTED));
     }
 
@@ -445,10 +486,52 @@ where
         };
     }
 
+    // WAV sessions live under the caller's chunk directory. The notes
+    // markdown stays in the sibling `notes` directory, computed from
+    // that same parent, so `session-<millis>/` never lands on the
+    // notes file. Both are created only after the capture devices open:
+    // a rejected Start must not leave an empty session directory or an
+    // empty notes file behind.
+    let chunk_dir = output_dir;
+
     // `None` in the config means "whatever the OS calls default"; a name that
     // no longer exists falls back to the default inside `MicInput`. A system
     // source resolves a loopback, and `input_device` can pin one of several
-    // by stable id; a non-loopback id is rejected.
+    // by stable id; a non-loopback id is rejected. `Both` opens the
+    // microphone (`input_device`) and the first loopback, each with its own
+    // endpoint state, and transcribes on a worker thread.
+    if config.audio_source == AudioSource::Both {
+        let mic = MicInput::start_with_device("live-local", config.input_device.as_deref())?;
+        let system = SystemInput::start("live-local", None)?.into_mic();
+        if let Some(message) =
+            both_sides_share_one_device(mic.input().device_label(), system.input().device_label())
+        {
+            return Err(anyhow::anyhow!(message));
+        }
+        if let Some(output) = player_label.as_deref()
+            && labels_name_the_same_device(system.input().device_label(), output)
+        {
+            return Err(anyhow::anyhow!(
+                "system-audio capture and playback both use \"{output}\"; choose a different \
+                 --device so the pipeline does not transcribe its own speech"
+            ));
+        }
+        return run_dual_capture(DualCapture {
+            config: &config,
+            output_dir: chunk_dir,
+            seconds,
+            should_stop: should_stop.as_ref(),
+            on_event: &on_event,
+            provider: provider.as_ref(),
+            provider_name: &provider_name,
+            processor: processor.as_deref(),
+            process_mode: process_mode.as_ref(),
+            synthesizer: synthesizer.as_deref(),
+            player: player.as_mut(),
+            mic,
+            system,
+        });
+    }
     let mic: MicInput = match config.audio_source {
         AudioSource::Mic => {
             MicInput::start_with_device("live-local", config.input_device.as_deref())?
@@ -456,12 +539,14 @@ where
         AudioSource::System => {
             SystemInput::start("live-local", config.input_device.as_deref())?.into_mic()
         }
+        AudioSource::Both => unreachable!("both returns above"),
     };
     println!(
         "source:  {}",
         match config.audio_source {
             AudioSource::Mic => "microphone",
             AudioSource::System => "system audio (loopback)",
+            AudioSource::Both => "microphone and system audio",
         }
     );
     println!("device:  {}", mic.input().device_label());
@@ -489,6 +574,8 @@ where
         "chunk:   {} ms ({chunk_size} samples, {sample_rate} Hz, {channels} ch)",
         config.chunk_duration_ms
     );
+    // The chunk size above is the last fallible device step before the
+    // stream starts. Notes files wait until `play` succeeds.
     // Endpointing is frame-counted, so report what the configured values
     // actually resolve to: a 400 ms hangover on 1 s windows closes after a
     // full window of silence, and the log should say so.
@@ -501,21 +588,15 @@ where
         config.max_utterance_ms,
         endpoint::frames_for_ms(config.max_utterance_ms, config.chunk_duration_ms),
     );
-    // Notes keeps every WAV. A fresh directory per session means the next
-    // run does not overwrite `live_utterance_001.wav` from the previous one.
-    let notes_session = if process_mode.is_none() {
-        Some(notes_session_dir(output_dir)?)
-    } else {
-        None
-    };
-    let output_dir = notes_session.as_deref().unwrap_or(output_dir);
-    println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
         None => println!("duration: until stopped\n"),
     }
 
     mic.play()?;
+    let (notes_output, mut notes) = open_notes_after_devices(&config, chunk_dir)?;
+    let output_dir = notes_output.as_path();
+    println!("output:  {}/", output_dir.display());
 
     // Emit the first event: capture has started.
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
@@ -558,6 +639,7 @@ where
         captured_ms,
         spoken: 0,
         spoken_ms: 0,
+        also_clear: None,
     };
     let stages = UtteranceStages {
         provider: provider.as_ref(),
@@ -567,7 +649,6 @@ where
         process_mode: process_mode.as_ref(),
         synthesizer: synthesizer.as_deref(),
         transcript_only,
-        audio_source: config.audio_source,
         on_event: &on_event,
         output_dir,
         sample_rate,
@@ -627,7 +708,18 @@ where
                     }
                     utterance_index += 1;
                     let utterance = std::mem::take(&mut pending_samples);
-                    if stages.run(utterance_index, frames, &utterance, Some(&mut speaker))? {
+                    let elapsed = start.elapsed();
+                    if stages.run(
+                        utterance_index,
+                        frames,
+                        &utterance,
+                        UtteranceNote {
+                            source: config.audio_source,
+                            notes: notes.as_mut(),
+                            elapsed,
+                        },
+                        Some(&mut speaker),
+                    )? {
                         // Playback happened: the audio captured meanwhile was
                         // our own voice, so an open utterance cannot span it.
                         endpoint_state.reset();
@@ -652,7 +744,14 @@ where
         &endpoint_config,
         &mut pending_samples,
         &mut utterance_index,
-        stop_requested(),
+        SessionEnd {
+            stop_requested: stop_requested(),
+            note: UtteranceNote {
+                source: config.audio_source,
+                notes: notes.as_mut(),
+                elapsed: start.elapsed(),
+            },
+        },
     )?;
 
     // Counters out of the speaker first: it borrows the mic (and the
@@ -676,6 +775,12 @@ where
 /// is what left `output/live_chunks` empty: notes finishes each utterance
 /// immediately, so the file is gone before the next tick, and a killed
 /// process never reaches this function to flush what was still buffered.
+/// The open utterance and whether the session was asked to stop.
+struct SessionEnd<'a> {
+    stop_requested: bool,
+    note: UtteranceNote<'a>,
+}
+
 fn stop_live_session<F>(
     stages: &UtteranceStages<'_, F>,
     speaker: Option<&mut Speaker<'_>>,
@@ -683,12 +788,12 @@ fn stop_live_session<F>(
     endpoint_config: &EndpointConfig,
     pending_samples: &mut Vec<f32>,
     utterance_index: &mut usize,
-    stop_requested: bool,
+    end: SessionEnd<'_>,
 ) -> Result<()>
 where
     F: Fn(AppEvent),
 {
-    let cause = stop_cause_for(stop_requested, stages.transcript_only);
+    let cause = stop_cause_for(end.stop_requested, stages.transcript_only);
     match stop_flush(
         endpoint_state,
         endpoint_config,
@@ -698,7 +803,7 @@ where
         StopFlush::Speak { frames } => {
             *utterance_index += 1;
             let utterance = std::mem::take(pending_samples);
-            stages.run(*utterance_index, frames, &utterance, speaker)?;
+            stages.run(*utterance_index, frames, &utterance, end.note, speaker)?;
         }
         StopFlush::Drop => pending_samples.clear(),
     }
@@ -727,6 +832,9 @@ struct Speaker<'a> {
     spoken: usize,
     /// Rendered milliseconds actually played, on success.
     spoken_ms: u64,
+    /// Second capture buffer to drop while this one is speaking.
+    /// Set when the session captures the microphone and system audio.
+    also_clear: Option<&'a MicInput>,
 }
 
 impl Speaker<'_> {
@@ -747,6 +855,9 @@ impl Speaker<'_> {
             self.spoken_ms += crate::synthesis::chunk_duration_ms(chunk);
         }
         let dropped = self.mic.clear();
+        if let Some(other) = self.also_clear {
+            let _ = other.clear();
+        }
 
         let backlog = playback_backlog(dropped, self.chunk_size);
         if backlog.requires_clear() {
@@ -765,9 +876,17 @@ impl Speaker<'_> {
             self.tick,
             self.captured_ms,
             self.gate,
+            self.also_clear,
         );
         playback
     }
+}
+
+/// What a closed utterance needs in order to land in the notes file.
+struct UtteranceNote<'a> {
+    source: AudioSource,
+    notes: Option<&'a mut NotesWriter>,
+    elapsed: Duration,
 }
 
 /// The stages every closed utterance goes through. Notes mode stops after
@@ -788,9 +907,6 @@ struct UtteranceStages<'a, F> {
     /// processor or synthesizer call, including when a caller attached
     /// those stages by mistake.
     transcript_only: bool,
-    /// Capture source for every utterance in this session. The transcript
-    /// event's speaker is derived from it.
-    audio_source: AudioSource,
     on_event: &'a F,
     output_dir: &'a Path,
     sample_rate: u32,
@@ -812,6 +928,7 @@ where
         utterance_index: usize,
         frames: usize,
         samples: &[f32],
+        note: UtteranceNote<'_>,
         speaker: Option<&mut Speaker<'_>>,
     ) -> Result<bool> {
         let filename = format_live_utterance_filename(utterance_index);
@@ -836,8 +953,13 @@ where
         // The transcript and output events use the configured provider name
         // verbatim so the UI shows exactly what the user selected, and the
         // configured language pair (no hardcoded en/es).
-        let spoke =
-            self.transcribe_process_and_speak(utterance_index, duration_ms, &wav_path, speaker);
+        let spoke = self.transcribe_process_and_speak(
+            utterance_index,
+            duration_ms,
+            &wav_path,
+            note,
+            speaker,
+        );
 
         let _ = io::stdout().flush();
 
@@ -864,6 +986,7 @@ where
         utterance_index: usize,
         duration_ms: u64,
         wav_path: &Path,
+        note: UtteranceNote<'_>,
         speaker: Option<&mut Speaker<'_>>,
     ) -> bool {
         let wav_path_str = wav_path.to_string_lossy().to_string();
@@ -872,113 +995,134 @@ where
         // transcript is dropped. Transcribe that kept note without the
         // flag. An in-flight notes request still receives the flag, so
         // Ctrl-C during the HTTP call can cancel it.
-        let cancel = match self.should_stop {
-            Some(stop) if self.transcript_only && LiveStop::requested(stop) => None,
-            other => other,
-        };
+        let cancel = transcribe_stop(self.should_stop, self.transcript_only);
         let result = self.provider.transcribe(&wav_path_str, cancel);
         // Stop may race with a reply already in the pipe. Translate and
         // respond drop that turn so shutdown does not start another model
         // request. Notes keeps a transcript it already has.
-        if !self.transcript_only && self.should_stop.is_some_and(LiveStop::requested) {
+        if drop_transcript_after_stop(
+            self.transcript_only,
+            self.should_stop.is_some_and(LiveStop::requested),
+        ) {
             return false;
         }
         match result {
             Ok(None) => false,
             Ok(Some(text)) => {
-                (self.on_event)(build_transcript_event(
-                    utterance_index,
-                    text.clone(),
-                    self.provider_name.to_string(),
-                    true,
-                    duration_ms,
-                    self.audio_source,
-                ));
+                self.deliver_transcript(utterance_index, duration_ms, text, note, speaker)
+            }
+            Err(e) => {
+                (self.on_event)(build_error_event(format!(
+                    "[utterance {utterance_index}] transcription error: {e}"
+                )));
+                false
+            }
+        }
+    }
 
-                if self.transcript_only {
-                    return false;
-                }
-                let (Some(processor), Some(process_mode), Some(synthesizer)) =
-                    (self.processor, self.process_mode, self.synthesizer)
-                else {
-                    (self.on_event)(build_error_event(format!(
-                        "[utterance {utterance_index}] processor error: process stage was not built"
-                    )));
-                    return false;
-                };
+    fn deliver_transcript(
+        &self,
+        utterance_index: usize,
+        duration_ms: u64,
+        text: String,
+        note: UtteranceNote<'_>,
+        speaker: Option<&mut Speaker<'_>>,
+    ) -> bool {
+        if !record_notes_line(
+            note.notes,
+            note.elapsed,
+            note.source,
+            &text,
+            utterance_index,
+            self.on_event,
+        ) {
+            return false;
+        }
+        let event = match build_transcript_event(
+            utterance_index,
+            text.clone(),
+            self.provider_name.to_string(),
+            true,
+            duration_ms,
+            note.source,
+        ) {
+            Ok(event) => event,
+            Err(message) => {
+                (self.on_event)(build_error_event(format!(
+                    "[utterance {utterance_index}] {message}"
+                )));
+                return false;
+            }
+        };
+        (self.on_event)(event);
 
-                match processor.process(&text, process_mode) {
-                    Ok(Some(output)) => {
-                        // The rendered text is both the UI payload and the
-                        // thing to speak, so keep a copy before the event
-                        // takes ownership. The guard's verdict travels in
-                        // the event either way: silent in the room,
-                        // visible on screen.
-                        (self.on_event)(build_output_event(utterance_index, &output));
+        if self.transcript_only {
+            return false;
+        }
+        let (Some(processor), Some(process_mode), Some(synthesizer)) =
+            (self.processor, self.process_mode, self.synthesizer)
+        else {
+            (self.on_event)(build_error_event(format!(
+                "[utterance {utterance_index}] processor error: process stage was not built"
+            )));
+            return false;
+        };
 
-                        // A blocked reply (layer a suggestion, layer b
-                        // refusal, or an unapproved respond answer) is
-                        // shown and never synthesized. Return false: no
-                        // speaker time was consumed, so the caller must
-                        // keep listening. The three-way contract, same
-                        // split the processor has: `Ok(None)` is deliberate
-                        // silence (nothing to speak), `Err` is a real
-                        // failure the user must see, never silence.
-                        match synthesize_output(
-                            process_mode,
-                            &output,
-                            synthesizer,
-                            self.target_language,
-                        ) {
-                            Ok(Some((speech, chunk))) => {
-                                let duration_ms = chunk_duration_ms(&chunk);
-                                (self.on_event)(build_speech_event(
-                                    utterance_index,
-                                    speech.text,
-                                    speech.language,
-                                    duration_ms,
-                                    chunk.is_final,
-                                ));
+        match processor.process(&text, process_mode) {
+            Ok(Some(output)) => {
+                // The rendered text is both the UI payload and the
+                // thing to speak, so keep a copy before the event
+                // takes ownership. The guard's verdict travels in
+                // the event either way: silent in the room,
+                // visible on screen.
+                (self.on_event)(build_output_event(utterance_index, &output));
 
-                                let Some(speaker) = speaker else {
-                                    (self.on_event)(build_error_event(format!(
-                                        "[utterance {utterance_index}] playback error: no player for this utterance"
-                                    )));
-                                    return false;
-                                };
-                                if let Err(e) = speaker.speak(utterance_index, &chunk) {
-                                    (self.on_event)(build_error_event(format!(
-                                        "[utterance {utterance_index}] playback error: {e}"
-                                    )));
-                                }
-                                true
-                            }
-                            Ok(None) => false,
-                            Err(e) => {
-                                (self.on_event)(build_error_event(format!(
-                                    "[utterance {utterance_index}] speech error: {e}"
-                                )));
-                                false
-                            }
+                // A blocked reply, including every respond reply in v1,
+                // is shown and never synthesized. `synthesize_output`
+                // is that gate. Return false: no speaker time was
+                // consumed, so the caller must keep listening.
+                match synthesize_output(process_mode, &output, synthesizer, self.target_language) {
+                    Ok(Some((speech, chunk))) => {
+                        let duration_ms = chunk_duration_ms(&chunk);
+                        (self.on_event)(build_speech_event(
+                            utterance_index,
+                            speech.text,
+                            speech.language,
+                            duration_ms,
+                            chunk.is_final,
+                        ));
+
+                        let Some(speaker) = speaker else {
+                            (self.on_event)(build_error_event(format!(
+                                "[utterance {utterance_index}] playback error: no player for this utterance"
+                            )));
+                            return false;
+                        };
+                        if let Err(e) = speaker.speak(utterance_index, &chunk) {
+                            (self.on_event)(build_error_event(format!(
+                                "[utterance {utterance_index}] playback error: {e}"
+                            )));
                         }
+                        true
                     }
-                    // Deliberate silence: the transcript already went out and
-                    // there is nothing to render.
                     Ok(None) => false,
-                    // A failing processor is reported, not swallowed: the
-                    // user heard/read a transcript and deserves to know why
-                    // no translation followed.
                     Err(e) => {
                         (self.on_event)(build_error_event(format!(
-                            "[utterance {utterance_index}] processor error: {e}"
+                            "[utterance {utterance_index}] speech error: {e}"
                         )));
                         false
                     }
                 }
             }
+            // Deliberate silence: the transcript already went out and
+            // there is nothing to render.
+            Ok(None) => false,
+            // A failing processor is reported, not swallowed: the
+            // user heard/read a transcript and deserves to know why
+            // no translation followed.
             Err(e) => {
                 (self.on_event)(build_error_event(format!(
-                    "[utterance {utterance_index}] transcription error: {e}"
+                    "[utterance {utterance_index}] processor error: {e}"
                 )));
                 false
             }
@@ -991,12 +1135,46 @@ where
 /// No capture device, no processor, and no synthesizer. The caller has
 /// already validated `config`. A path that is missing or not a WAV is an
 /// error. The file is left in place: this is the user's recording, not a
-/// temporary utterance the live loop wrote.
-pub fn run_notes_file<F>(config: &AppRuntimeConfig, wav_path: &Path, on_event: F) -> Result<()>
+/// temporary utterance the live loop wrote. The notes line is appended
+/// before the transcript event, so it is on disk before the session stops.
+///
+/// Returns the session notes file. `notes_dir` is created if missing.
+pub fn run_notes_file<F>(
+    config: &AppRuntimeConfig,
+    wav_path: &Path,
+    notes_dir: &Path,
+    on_event: F,
+) -> Result<PathBuf>
 where
     F: Fn(AppEvent),
 {
-    run_notes_file_with_stop(config, wav_path, None, on_event)
+    let source = match config.audio_source {
+        AudioSource::Both => {
+            anyhow::bail!(
+                "--source both needs --file for the microphone and --remote-file for system audio"
+            )
+        }
+        source => source,
+    };
+    run_notes_files_with_stop(config, notes_dir, &[(wav_path, source)], None, on_event)
+}
+
+/// Transcribe labeled WAVs in order and append each line before the next.
+///
+/// `parts` are `(path, side)`. A side of [`AudioSource::Both`] is rejected:
+/// each utterance names the microphone or system audio. This is the
+/// no-device path for a notes session, including both sides when the
+/// machine has neither a microphone nor a loopback.
+pub fn run_notes_files<F>(
+    config: &AppRuntimeConfig,
+    notes_dir: &Path,
+    parts: &[(&Path, AudioSource)],
+    on_event: F,
+) -> Result<PathBuf>
+where
+    F: Fn(AppEvent),
+{
+    run_notes_files_with_stop(config, notes_dir, parts, None, on_event)
 }
 
 /// [`run_notes_file`] plus the CLI stop flag.
@@ -1009,23 +1187,60 @@ where
 pub fn run_notes_file_with_stop<F>(
     config: &AppRuntimeConfig,
     wav_path: &Path,
+    notes_dir: &Path,
     should_stop: Option<&LiveStop<'_>>,
     on_event: F,
-) -> Result<()>
+) -> Result<PathBuf>
+where
+    F: Fn(AppEvent),
+{
+    let source = match config.audio_source {
+        AudioSource::Both => {
+            anyhow::bail!(
+                "--source both needs --file for the microphone and --remote-file for system audio"
+            )
+        }
+        source => source,
+    };
+    run_notes_files_with_stop(
+        config,
+        notes_dir,
+        &[(wav_path, source)],
+        should_stop,
+        on_event,
+    )
+}
+
+/// Same as [`run_notes_files`], and the stop flag the Ctrl-C handler sets.
+pub fn run_notes_files_with_stop<F>(
+    config: &AppRuntimeConfig,
+    notes_dir: &Path,
+    parts: &[(&Path, AudioSource)],
+    should_stop: Option<&LiveStop<'_>>,
+    on_event: F,
+) -> Result<PathBuf>
 where
     F: Fn(AppEvent),
 {
     let provider = transcription::build_provider(&config.transcription_provider)?;
-    run_notes_file_with(config, wav_path, provider.as_ref(), should_stop, on_event)
+    run_notes_file_with(
+        config,
+        notes_dir,
+        parts,
+        provider.as_ref(),
+        should_stop,
+        on_event,
+    )
 }
 
 pub fn run_notes_file_with<F>(
     config: &AppRuntimeConfig,
-    wav_path: &Path,
+    notes_dir: &Path,
+    parts: &[(&Path, AudioSource)],
     provider: &dyn crate::transcription::LocalTranscriptionProvider,
     should_stop: Option<&LiveStop<'_>>,
     on_event: F,
-) -> Result<()>
+) -> Result<PathBuf>
 where
     F: Fn(AppEvent),
 {
@@ -1034,42 +1249,69 @@ where
             "--file is the no-microphone path for --mode notes; drop --file or pass --mode notes"
         );
     }
-    if !wav_path.is_file() {
-        anyhow::bail!("no such WAV: {}", wav_path.display());
+    if parts.is_empty() {
+        anyhow::bail!("notes file path needs at least one WAV");
     }
-    let duration_ms = notes_wav_duration_ms(wav_path)?;
+    let mut durations = Vec::with_capacity(parts.len());
+    for (wav_path, source) in parts {
+        if TranscriptSpeaker::from_audio_source(*source).is_none() {
+            anyhow::bail!("a notes utterance source must be mic or system, not both");
+        }
+        if !wav_path.is_file() {
+            anyhow::bail!("no such WAV: {}", wav_path.display());
+        }
+        // A bad file must fail before the notes file exists and before
+        // Listening, including a bad second file in a both-source run.
+        durations.push(notes_wav_duration_ms(wav_path)?);
+    }
     println!("provider: {}", provider.name());
     println!("mode:    notes (transcript only; processor and synthesizer are not used)");
-    println!("file:    {}", wav_path.display());
-
+    let mut notes = NotesWriter::create_session(notes_dir, SystemTime::now())
+        .with_context(|| format!("create notes file in {}", notes_dir.display()))?;
+    println!("notes:   {}", notes.path().display());
+    let started = Instant::now();
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
     if should_stop.is_some_and(LiveStop::requested) {
         on_event(AppEvent::StatusChanged(AppStatus::Stopped));
-        return Ok(());
+        return Ok(notes.path().to_path_buf());
     }
-    let path_str = wav_path.to_string_lossy();
-    match provider.transcribe(&path_str, should_stop) {
-        Ok(Some(text)) => on_event(build_transcript_event(
-            1,
-            text,
-            config.transcription_provider.clone(),
-            true,
-            duration_ms,
-            config.audio_source,
-        )),
-        // Stop cancelled the request. No transcript and no provider error.
-        Ok(None) => {}
-        Err(err) if should_stop.is_some_and(LiveStop::requested) => {
-            let _ = err;
+    for (offset, ((wav_path, source), duration_ms)) in parts.iter().zip(durations).enumerate() {
+        let index = offset + 1;
+        println!("file:    {}", wav_path.display());
+        let wav_path_str = wav_path.to_string_lossy().to_string();
+        match provider.transcribe(&wav_path_str, should_stop) {
+            Ok(Some(text)) => {
+                let elapsed = started.elapsed();
+                if !record_notes_line(Some(&mut notes), elapsed, *source, &text, index, &on_event) {
+                    continue;
+                }
+                let event = build_transcript_event(
+                    index,
+                    text,
+                    config.transcription_provider.clone(),
+                    true,
+                    duration_ms,
+                    *source,
+                )
+                .map_err(anyhow::Error::msg)?;
+                on_event(event);
+            }
+            Ok(None) => {}
+            Err(err) if should_stop.is_some_and(LiveStop::requested) => {
+                let _ = err;
+            }
+            Err(err) => {
+                let message = format!("[utterance {index}] transcription error: {err}");
+                on_event(build_error_event(message.clone()));
+                return Err(err.context(message));
+            }
         }
-        Err(err) => {
-            let message = format!("[utterance 1] transcription error: {err}");
-            on_event(build_error_event(message.clone()));
-            return Err(err.context(message));
+        if should_stop.is_some_and(LiveStop::requested) {
+            break;
         }
     }
     on_event(AppEvent::StatusChanged(AppStatus::Stopped));
-    Ok(())
+    Ok(notes.path().to_path_buf())
 }
 
 /// Discard capture until the gate allows draining again.
@@ -1077,31 +1319,576 @@ where
 /// Runs **after** playback returned (`end_speaking`) and after the caller
 /// cleared the buffer, so the only thing still blocking is the reverb tail.
 /// Anything captured during this window is thrown away too: it can be room
-/// reverb or the device's own output latency. Draining the playback backlog
-/// is deliberately not this function's job — that is `MicInput::clear`,
-/// because a single chunk can outlast the whole tail and the leftovers
-/// would then be transcribed as our own voice. The pure decision lives in
-/// [`crate::audio::gate::HalfDuplexGate::drain_allowed`].
+/// reverb or the device's own output latency. The wait is the remaining
+/// tail, not a whole capture tick: a 250 ms tail must not throw away the
+/// rest of a 1 s chunk. Both buffers are cleared only for that wait.
+/// Draining the playback backlog is deliberately not this function's job —
+/// that is `MicInput::clear`, because a single chunk can outlast the whole
+/// tail and the leftovers would then be transcribed as our own voice. The
+/// pure decision lives in [`crate::audio::gate::HalfDuplexGate::drain_allowed`].
 fn discard_blocked_capture(
     mic: &MicInput,
     chunk_size: usize,
     tick: Duration,
     captured_ms: u64,
     gate: &mut HalfDuplexGate,
+    also: Option<&MicInput>,
+) {
+    discard_blocked_capture_with(
+        gate,
+        tick,
+        captured_ms,
+        || mic.next_chunk(chunk_size).is_some(),
+        thread::sleep,
+        || drop_capture_buffers(mic, also),
+    );
+}
+
+/// How long to wait when the capture buffer is empty.
+///
+/// Never longer than the tail still left, and never longer than one tick.
+/// A zero tail still waits one millisecond so the loop cannot spin.
+fn tail_wait(tail_remaining_ms: u64, tick: Duration) -> Duration {
+    let tick = if tick.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        tick
+    };
+    if tail_remaining_ms == 0 {
+        return Duration::from_millis(1);
+    }
+    Duration::from_millis(tail_remaining_ms).min(tick)
+}
+
+/// The loop [`discard_blocked_capture`] runs. Injected so a test can see
+/// the wait and the clears without a capture device.
+fn discard_blocked_capture_with(
+    gate: &mut HalfDuplexGate,
+    tick: Duration,
+    captured_ms: u64,
+    mut next_chunk: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+    mut clear: impl FnMut(),
 ) {
     while !gate.drain_allowed() {
-        if mic.next_chunk(chunk_size).is_some() {
-            gate.advance(captured_ms);
+        if next_chunk() {
+            let step = if captured_ms == 0 {
+                tail_wait(gate.tail_remaining_ms(), tick).as_millis() as u64
+            } else {
+                captured_ms
+            };
+            gate.advance(step);
+            clear();
         } else {
-            // Nothing buffered: wait one tick and let the tail elapse.
-            // `captured_ms` is 0 for a degenerate config, so fall back to
-            // the tick length to guarantee progress.
-            thread::sleep(tick);
-            gate.advance(captured_ms.max(tick.as_millis() as u64));
+            let wait = tail_wait(gate.tail_remaining_ms(), tick);
+            sleep(wait);
+            gate.advance(wait.as_millis() as u64);
+            clear();
         }
     }
 }
 
+fn drop_capture_buffers(mic: &MicInput, also: Option<&MicInput>) {
+    let _ = mic.clear();
+    if let Some(other) = also {
+        let _ = other.clear();
+    }
+}
+
+/// Append one notes line for a single capture side.
+///
+/// Returns `false` when `source` is [`AudioSource::Both`]: that value is a
+/// session mode, and storing it would make the utterance's source a lie.
+/// A disk error is reported and still returns `true` so the transcript
+/// event is not dropped.
+fn record_notes_line<F>(
+    notes: Option<&mut NotesWriter>,
+    elapsed: Duration,
+    source: AudioSource,
+    text: &str,
+    utterance_index: usize,
+    on_event: &F,
+) -> bool
+where
+    F: Fn(AppEvent),
+{
+    let Some(who) = TranscriptSpeaker::from_audio_source(source) else {
+        on_event(build_error_event(format!(
+            "[utterance {utterance_index}] internal error: utterance source must be mic or system"
+        )));
+        return false;
+    };
+    if let Some(writer) = notes
+        && let Err(err) = writer.append_utterance(elapsed, who, text)
+    {
+        on_event(build_error_event(format!(
+            "[utterance {utterance_index}] notes error: {err}"
+        )));
+    }
+    true
+}
+
+/// Notes artifacts for a session whose capture devices are already open.
+///
+/// Translate and respond keep the caller's chunk directory and write no
+/// markdown. Notes creates `session-<millis>/` under that directory and
+/// the sibling markdown file. Call this only after `play` succeeds, so a
+/// rejected Start leaves neither behind. If the markdown file cannot be
+/// created, the empty session directory is removed.
+fn open_notes_after_devices(
+    config: &AppRuntimeConfig,
+    chunk_dir: &Path,
+) -> Result<(PathBuf, Option<NotesWriter>)> {
+    if process_mode_for(config).is_some() {
+        return Ok((chunk_dir.to_path_buf(), None));
+    }
+    let session = notes_session_dir(chunk_dir)?;
+    match open_notes_session(config, chunk_dir) {
+        Ok(notes) => Ok((session, notes)),
+        Err(err) => {
+            let _ = fs::remove_dir(&session);
+            Err(err)
+        }
+    }
+}
+
+fn open_notes_session(config: &AppRuntimeConfig, output_dir: &Path) -> Result<Option<NotesWriter>> {
+    if process_mode_for(config).is_some() {
+        return Ok(None);
+    }
+    let dir = notes_dir_beside(output_dir);
+    let writer = NotesWriter::create_session(&dir, SystemTime::now())
+        .with_context(|| format!("create notes file in {}", dir.display()))?;
+    println!("notes:   {}", writer.path().display());
+    Ok(Some(writer))
+}
+
+/// `output/live_chunks` -> `output/notes`, and the same sibling under the
+/// desktop app-data directory.
+fn notes_dir_beside(live_chunks_dir: &Path) -> PathBuf {
+    match live_chunks_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("notes"),
+        _ => PathBuf::from(crate::config::NOTES_DIR),
+    }
+}
+
+/// One capture side's endpoint state. `Both` is rejected: a side is the
+/// microphone or system audio.
+struct SideCapture {
+    source: AudioSource,
+    state: EndpointState,
+    pending: Vec<f32>,
+}
+
+impl SideCapture {
+    fn new(source: AudioSource) -> Option<Self> {
+        match source {
+            AudioSource::Mic | AudioSource::System => Some(Self {
+                source,
+                state: EndpointState::new(),
+                pending: Vec::new(),
+            }),
+            AudioSource::Both => None,
+        }
+    }
+}
+
+/// Drop audio captured while this side was playing our own voice.
+fn abandon_open_side(side: &mut SideCapture) {
+    side.state.reset();
+    side.pending.clear();
+}
+
+enum FrameOutcome {
+    Continue,
+    Discard,
+    Utterance { frames: usize, samples: Vec<f32> },
+}
+
+/// Feed one frame into one side. The closed utterance's source is
+/// [`SideCapture::source`], which is never [`AudioSource::Both`].
+fn accept_frame(
+    side: &mut SideCapture,
+    samples: &[f32],
+    is_speech: bool,
+    config: &EndpointConfig,
+) -> FrameOutcome {
+    if side.state.is_open() || is_speech {
+        side.pending.extend_from_slice(samples);
+    }
+    match endpoint::advance(&mut side.state, is_speech, config) {
+        EndpointDecision::Continue => FrameOutcome::Continue,
+        EndpointDecision::Discard => {
+            side.pending.clear();
+            FrameOutcome::Discard
+        }
+        EndpointDecision::Utterance { frames } => FrameOutcome::Utterance {
+            frames,
+            samples: std::mem::take(&mut side.pending),
+        },
+    }
+}
+
+struct TranscriptJob {
+    index: usize,
+    source: AudioSource,
+    wav_path: PathBuf,
+    duration_ms: u64,
+    elapsed: Duration,
+}
+
+struct TranscriptReply {
+    index: usize,
+    source: AudioSource,
+    duration_ms: u64,
+    elapsed: Duration,
+    wav_path: PathBuf,
+    text: std::result::Result<String, String>,
+}
+
+struct DualCapture<'a, F> {
+    config: &'a AppRuntimeConfig,
+    output_dir: &'a Path,
+    seconds: Option<u64>,
+    should_stop: Option<&'a LiveStop<'a>>,
+    on_event: &'a F,
+    provider: &'a dyn LocalTranscriptionProvider,
+    provider_name: &'a str,
+    processor: Option<&'a dyn Processor>,
+    process_mode: Option<&'a ProcessMode>,
+    synthesizer: Option<&'a dyn Synthesizer>,
+    player: &'a mut dyn Player,
+    mic: MicInput,
+    system: MicInput,
+}
+
+/// Capture the microphone and system audio together.
+///
+/// Each side has its own [`EndpointState`]. Closed utterances are sent on
+/// a channel to one transcription thread, in the order they closed. Replies
+/// come back in that same order. `should_stop` drops an open utterance on
+/// each side and then drops the job sender so the worker exits after the
+/// utterance it has already started.
+fn run_dual_capture<F>(session: DualCapture<'_, F>) -> Result<()>
+where
+    F: Fn(AppEvent),
+{
+    let DualCapture {
+        config,
+        output_dir,
+        seconds,
+        should_stop,
+        on_event,
+        provider,
+        provider_name,
+        processor,
+        process_mode,
+        synthesizer,
+        player,
+        mic,
+        system,
+    } = session;
+
+    println!("source:  microphone and system audio");
+    println!("mic:     {}", mic.input().device_label());
+    println!("system:  {}", system.input().device_label());
+    let mic_rate = mic.sample_rate();
+    let system_rate = system.sample_rate();
+    let mic_chunk = mic.chunk_size(config.chunk_duration_ms)?;
+    let system_chunk = system.chunk_size(config.chunk_duration_ms)?;
+    println!(
+        "chunk:   {} ms (mic {mic_chunk} samples @ {mic_rate} Hz, system {system_chunk} samples @ {system_rate} Hz)",
+        config.chunk_duration_ms
+    );
+    match seconds {
+        Some(s) => println!("duration: {s} s\n"),
+        None => println!("duration: until stopped\n"),
+    }
+    mic.play()?;
+    system.play()?;
+    let (notes_output, mut notes) = open_notes_after_devices(config, output_dir)?;
+    let output_dir = notes_output.as_path();
+    println!("output:  {}/", output_dir.display());
+    on_event(AppEvent::StatusChanged(AppStatus::Listening));
+
+    let started = Instant::now();
+    let total_duration = seconds.map(Duration::from_secs);
+    let tick = Duration::from_millis(config.chunk_duration_ms);
+    let endpoint_config = EndpointConfig {
+        chunk_duration_ms: config.chunk_duration_ms,
+        hangover_ms: config.hangover_ms,
+        min_speech_ms: config.min_speech_ms,
+        max_utterance_ms: config.max_utterance_ms,
+    };
+    let mut mic_side = SideCapture::new(AudioSource::Mic).expect("mic is a side");
+    let mut system_side = SideCapture::new(AudioSource::System).expect("system is a side");
+    let utterance_index = Cell::new(0_usize);
+    let threshold = config.volume_threshold;
+    let (job_tx, job_rx) = mpsc::channel::<TranscriptJob>();
+    let (reply_tx, reply_rx) = mpsc::channel::<TranscriptReply>();
+
+    thread::scope(|scope| -> Result<()> {
+        scope.spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                // A notes flush enqueues both sides after Stop is set.
+                // Passing the raised flag would drop You and Remote.
+                // An in-flight request still receives the flag.
+                let cancel = transcribe_stop(should_stop, process_mode.is_none());
+                let text = match provider.transcribe(&job.wav_path.to_string_lossy(), cancel) {
+                    Ok(None) => {
+                        // No reply is coming, so this is the only chance
+                        // to delete a translate/respond temp WAV.
+                        release_utterance_wav(process_mode.is_none(), &job.wav_path, job.index);
+                        continue;
+                    }
+                    Ok(Some(text)) => Ok(text),
+                    Err(_) if cancel.is_some_and(LiveStop::requested) => {
+                        release_utterance_wav(process_mode.is_none(), &job.wav_path, job.index);
+                        continue;
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+                let reply = TranscriptReply {
+                    index: job.index,
+                    source: job.source,
+                    duration_ms: job.duration_ms,
+                    elapsed: job.elapsed,
+                    wav_path: job.wav_path,
+                    text,
+                };
+                if reply_tx.send(reply).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut gate = HalfDuplexGate::with_default_tail();
+        let captured_ms = mic_chunk as u64 * 1_000 / (mic_rate as u64 * mic.channels() as u64);
+        let mut speaker = Speaker {
+            player,
+            gate: &mut gate,
+            mic: &mic,
+            chunk_size: mic_chunk,
+            tick,
+            captured_ms,
+            spoken: 0,
+            spoken_ms: 0,
+            also_clear: Some(&system),
+        };
+        let target_lang = config.target_language.clone();
+        let stages = UtteranceStages {
+            provider,
+            should_stop,
+            provider_name,
+            processor,
+            process_mode,
+            synthesizer,
+            transcript_only: process_mode.is_none(),
+            on_event,
+            output_dir,
+            sample_rate: mic_rate,
+            channels: mic.channels(),
+            chunk_duration_ms: config.chunk_duration_ms,
+            target_language: &target_lang,
+        };
+
+        let enqueue = |side: &mut SideCapture,
+                       samples: &[f32],
+                       sample_rate: u32,
+                       channels: u16,
+                       tx: &mpsc::Sender<TranscriptJob>|
+         -> Result<()> {
+            let avg = calculate_average_volume(samples);
+            let is_speech = should_transcribe_chunk(avg, threshold);
+            match accept_frame(side, samples, is_speech, &endpoint_config) {
+                FrameOutcome::Continue => Ok(()),
+                FrameOutcome::Discard => {
+                    println!(
+                        "{} discarded (below {} ms of speech)",
+                        live_utterance_status_message(utterance_index.get() + 1, "burst"),
+                        endpoint_config.min_speech_ms,
+                    );
+                    Ok(())
+                }
+                FrameOutcome::Utterance { frames, samples } => {
+                    // Notes keeps a closed utterance on stop. Translate and
+                    // respond drop it so shutdown does not start another
+                    // model request.
+                    let stop_requested = should_stop.is_some_and(LiveStop::requested);
+                    if stop_requested && process_mode.is_some() {
+                        return Ok(());
+                    }
+                    let index = utterance_index.get() + 1;
+                    utterance_index.set(index);
+                    let filename = format_live_utterance_filename(index);
+                    let wav_path = output_dir.join(&filename);
+                    write_chunk_wav(&wav_path, &samples, channels, sample_rate).with_context(
+                        || format!("write live utterance WAV {}", wav_path.display()),
+                    )?;
+                    let duration_ms = endpoint::frames_to_ms(frames, config.chunk_duration_ms);
+                    println!(
+                        "{} ({} ms) | saved {}",
+                        live_utterance_status_message(index, "speech"),
+                        duration_ms,
+                        wav_path.display(),
+                    );
+                    let _ = tx.send(TranscriptJob {
+                        index,
+                        source: side.source,
+                        wav_path,
+                        duration_ms,
+                        elapsed: started.elapsed(),
+                    });
+                    Ok(())
+                }
+            }
+        };
+
+        let mut handle_reply = |reply: TranscriptReply| -> bool {
+            // Notes keeps the WAV. Translate and respond only needed it
+            // for the provider call.
+            release_utterance_wav(process_mode.is_none(), &reply.wav_path, reply.index);
+            // Stop may race with a reply already in the pipe. The drain
+            // after the capture loop is exactly that race: translate and
+            // respond must not process, synthesize, or play it. Notes
+            // keeps a transcript it already has.
+            if drop_transcript_after_stop(
+                stages.transcript_only,
+                should_stop.is_some_and(LiveStop::requested),
+            ) {
+                return false;
+            }
+            match reply.text {
+                Ok(text) => stages.deliver_transcript(
+                    reply.index,
+                    reply.duration_ms,
+                    text,
+                    UtteranceNote {
+                        source: reply.source,
+                        notes: notes.as_mut(),
+                        elapsed: reply.elapsed,
+                    },
+                    Some(&mut speaker),
+                ),
+                Err(err) => {
+                    (stages.on_event)(build_error_event(format!(
+                        "[utterance {}] transcription error: {err}",
+                        reply.index
+                    )));
+                    false
+                }
+            }
+        };
+
+        let limit = SessionLimit {
+            started,
+            total_duration,
+            should_stop,
+        };
+        let drive = |side: &mut SideCapture,
+                     input: &MicInput,
+                     chunk_size: usize,
+                     sample_rate: u32,
+                     channels: u16,
+                     tx: &mpsc::Sender<TranscriptJob>|
+         -> Result<()> {
+            // Checked before every pull. A source that always has another
+            // chunk would otherwise never return to the outer loop, so the
+            // timer and Stop would be ignored.
+            drain_side_until_session_ends(
+                || input.next_chunk(chunk_size),
+                &limit,
+                |samples| enqueue(side, samples, sample_rate, channels, tx),
+            )
+        };
+        let loop_result = (|| -> Result<()> {
+            loop {
+                if limit.reached() {
+                    break;
+                }
+                thread::sleep(tick);
+                while let Ok(reply) = reply_rx.try_recv() {
+                    if handle_reply(reply) {
+                        // Playback happened: the audio captured meanwhile
+                        // was our own voice, so an open utterance on
+                        // either side cannot span it.
+                        abandon_open_side(&mut mic_side);
+                        abandon_open_side(&mut system_side);
+                    }
+                }
+                drive(
+                    &mut mic_side,
+                    &mic,
+                    mic_chunk,
+                    mic_rate,
+                    mic.channels(),
+                    &job_tx,
+                )?;
+                drive(
+                    &mut system_side,
+                    &system,
+                    system_chunk,
+                    system_rate,
+                    system.channels(),
+                    &job_tx,
+                )?;
+            }
+            let cause = stop_cause_for(
+                should_stop.is_some_and(LiveStop::requested),
+                process_mode.is_none(),
+            );
+            for (side, rate, channels) in [
+                (&mut mic_side, mic_rate, mic.channels()),
+                (&mut system_side, system_rate, system.channels()),
+            ] {
+                match stop_flush(&side.state, &endpoint_config, side.pending.len(), cause) {
+                    StopFlush::Speak { frames } => {
+                        let samples = std::mem::take(&mut side.pending);
+                        let index = utterance_index.get() + 1;
+                        utterance_index.set(index);
+                        let filename = format_live_utterance_filename(index);
+                        let wav_path = output_dir.join(&filename);
+                        write_chunk_wav(&wav_path, &samples, channels, rate)?;
+                        let duration_ms = endpoint::frames_to_ms(frames, config.chunk_duration_ms);
+                        let _ = job_tx.send(TranscriptJob {
+                            index,
+                            source: side.source,
+                            wav_path,
+                            duration_ms,
+                            elapsed: started.elapsed(),
+                        });
+                    }
+                    StopFlush::Drop => side.pending.clear(),
+                }
+            }
+            Ok(())
+        })();
+
+        drop(job_tx);
+        while let Ok(reply) = reply_rx.recv() {
+            if handle_reply(reply) {
+                abandon_open_side(&mut mic_side);
+                abandon_open_side(&mut system_side);
+            }
+        }
+        let spoken = speaker.spoken;
+        let spoken_ms = speaker.spoken_ms;
+        loop_result?;
+        println!(
+            "\nLive local transcription finished. {} utterance(s) processed, {spoken} spoken ({spoken_ms} ms).",
+            utterance_index.get()
+        );
+        Ok(())
+    })?;
+
+    drop(mic);
+    drop(system);
+    on_event(AppEvent::StatusChanged(AppStatus::Stopped));
+    if process_mode.is_some() {
+        let _ = fs::remove_dir(output_dir);
+    }
+    Ok(())
+}
 /// When the capture loop should leave.
 ///
 /// A raised stop flag ends the session. A finite window still ends it
@@ -1131,6 +1918,40 @@ enum ChunkDrain {
     /// Stop pulling. Stop was pressed before a model request, and the
     /// outer check then ends the session.
     Stop,
+}
+
+/// Why `--source both` cannot open one device for both sides.
+///
+/// `None` means the labels name two devices. The message is the error a
+/// session returns when the microphone id is actually the loopback.
+fn both_sides_share_one_device(mic_label: &str, system_label: &str) -> Option<String> {
+    if labels_name_the_same_device(mic_label, system_label) {
+        Some(format!(
+            "microphone and system audio both use \"{}\"; --source both needs a microphone and a separate loopback, so point --input-device at the microphone",
+            mic_label.trim()
+        ))
+    } else {
+        None
+    }
+}
+
+/// Pull one capture side until it runs dry or the session ends.
+///
+/// The limit is read before every pull, same as
+/// [`drain_chunks_until_session_ends`]. A side whose buffer never returns
+/// `None` must still notice Stop and the capture timer.
+fn drain_side_until_session_ends(
+    mut next_chunk: impl FnMut() -> Option<Vec<f32>>,
+    limit: &SessionLimit<'_>,
+    mut on_chunk: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    while !limit.reached() {
+        let Some(samples) = next_chunk() else {
+            break;
+        };
+        on_chunk(&samples)?;
+    }
+    Ok(())
 }
 
 /// Pull chunks until the session limit or until `next_chunk` runs dry.
@@ -1641,7 +2462,6 @@ mod tests {
             process_mode: Some(&mode),
             synthesizer: Some(&bomb),
             transcript_only: true,
-            audio_source: AudioSource::Mic,
             on_event: &|event| events.lock().expect("events").push(event),
             output_dir: &dir,
             sample_rate: 16_000,
@@ -1650,7 +2470,17 @@ mod tests {
             target_language: "es",
         };
 
-        let spoke = stages.transcribe_process_and_speak(1, 1_000, &wav, None);
+        let spoke = stages.transcribe_process_and_speak(
+            1,
+            1_000,
+            &wav,
+            UtteranceNote {
+                source: AudioSource::Mic,
+                notes: None,
+                elapsed: Duration::from_secs(0),
+            },
+            None,
+        );
 
         assert!(!spoke);
         assert_eq!(bomb.calls.load(Ordering::SeqCst), 0);
@@ -1688,7 +2518,6 @@ mod tests {
             process_mode: None,
             synthesizer: None,
             transcript_only: true,
-            audio_source: AudioSource::System,
             on_event: &|event| events.lock().expect("events").push(event),
             output_dir: &dir,
             sample_rate: 16_000,
@@ -1697,7 +2526,17 @@ mod tests {
             target_language: "es",
         };
 
-        let spoke = stages.transcribe_process_and_speak(1, 1_000, &wav, None);
+        let spoke = stages.transcribe_process_and_speak(
+            1,
+            1_000,
+            &wav,
+            UtteranceNote {
+                source: AudioSource::System,
+                notes: None,
+                elapsed: Duration::from_secs(0),
+            },
+            None,
+        );
 
         assert!(!spoke);
         let events = events.lock().expect("events");
@@ -1736,7 +2575,6 @@ mod tests {
             process_mode: Some(&mode),
             synthesizer: Some(&synthesizer),
             transcript_only: false,
-            audio_source: AudioSource::Mic,
             on_event: &|event| events.lock().expect("events").push(event),
             output_dir: std::path::Path::new("."),
             sample_rate: 16_000,
@@ -1745,8 +2583,17 @@ mod tests {
             target_language: "es",
         };
 
-        let spoke =
-            stages.transcribe_process_and_speak(2, 500, std::path::Path::new("clip.wav"), None);
+        let spoke = stages.transcribe_process_and_speak(
+            2,
+            500,
+            std::path::Path::new("clip.wav"),
+            UtteranceNote {
+                source: AudioSource::Mic,
+                notes: None,
+                elapsed: Duration::from_secs(0),
+            },
+            None,
+        );
 
         assert!(!spoke);
         assert_eq!(processor.calls.load(Ordering::SeqCst), 1);
@@ -1772,10 +2619,16 @@ mod tests {
         let dir = fresh_dir("file");
         let wav = write_one_second_wav(&dir);
         let events = std::sync::Mutex::new(Vec::new());
-        run_notes_file(&notes_config(), &wav, |event| {
+        let notes_path = run_notes_file(&notes_config(), &wav, &dir, |event| {
             events.lock().expect("events").push(event);
         })
         .expect("notes file");
+        assert!(
+            std::fs::read_to_string(&notes_path)
+                .expect("notes")
+                .contains("[You]: mock transcript for sample.wav"),
+            "the notes line is on disk when the session returns"
+        );
 
         let events = events.lock().expect("events");
         assert!(matches!(
@@ -1811,7 +2664,7 @@ mod tests {
     fn run_notes_file_rejects_translate_mode() {
         let dir = fresh_dir("translate");
         let wav = write_one_second_wav(&dir);
-        let err = run_notes_file(&AppRuntimeConfig::default(), &wav, |_| {})
+        let err = run_notes_file(&AppRuntimeConfig::default(), &wav, &dir, |_| {})
             .expect_err("translate must not take the notes file path");
         assert!(
             err.to_string().contains("--mode notes"),
@@ -1825,10 +2678,217 @@ mod tests {
         let err = run_notes_file(
             &notes_config(),
             std::path::Path::new("/tmp/tardis-notes-missing.wav"),
+            std::path::Path::new("/tmp"),
             |_| {},
         )
         .expect_err("missing file");
         assert!(err.to_string().contains("no such WAV"), "got: {err}");
+    }
+
+    #[test]
+    fn run_notes_files_rejects_a_bad_second_wav_before_listening() {
+        let dir = fresh_dir("bad-second");
+        let good = write_one_second_wav(&dir);
+        let bad = dir.join("stereo.wav");
+        write_chunk_wav(&bad, &[0.2_f32; 32_000], 2, 16_000).expect("stereo wav");
+        let notes_dir = dir.join("notes");
+        let events = std::sync::Mutex::new(Vec::new());
+        let err = run_notes_files(
+            &notes_config(),
+            &notes_dir,
+            &[(&good, AudioSource::Mic), (&bad, AudioSource::System)],
+            |event| events.lock().expect("events").push(event),
+        )
+        .expect_err("a stereo file is not a notes WAV");
+        assert!(
+            err.to_string().contains("2 ch"),
+            "the error must name the file's channel count, got: {err}"
+        );
+        assert!(
+            events.lock().expect("events").is_empty(),
+            "a rejected file must not announce Listening"
+        );
+        assert!(
+            !notes_dir.exists(),
+            "a rejected file must not create the notes directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_utterance_wav_keeps_notes_and_deletes_translate() {
+        let dir = fresh_dir("wav-release");
+        let kept = dir.join("notes.wav");
+        let dropped = dir.join("translate.wav");
+        std::fs::write(&kept, b"wav").expect("notes wav");
+        std::fs::write(&dropped, b"wav").expect("translate wav");
+        release_utterance_wav(true, &kept, 1);
+        release_utterance_wav(false, &dropped, 2);
+        assert!(kept.is_file(), "notes keeps the utterance WAV");
+        assert!(!dropped.exists(), "translate deletes the temp WAV");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_transcript_after_stop_spares_notes() {
+        assert!(drop_transcript_after_stop(false, true));
+        assert!(!drop_transcript_after_stop(true, true));
+        assert!(!drop_transcript_after_stop(false, false));
+    }
+
+    #[test]
+    fn abandon_open_side_drops_pending_audio() {
+        let cfg = EndpointConfig {
+            chunk_duration_ms: 1_000,
+            hangover_ms: 1_000,
+            min_speech_ms: 200,
+            max_utterance_ms: 15_000,
+        };
+        let mut side = SideCapture::new(AudioSource::Mic).expect("mic");
+        assert!(matches!(
+            accept_frame(&mut side, &[0.2_f32; 8], true, &cfg),
+            FrameOutcome::Continue
+        ));
+        assert!(side.state.is_open());
+        assert!(!side.pending.is_empty());
+        abandon_open_side(&mut side);
+        assert!(!side.state.is_open());
+        assert!(side.pending.is_empty());
+    }
+
+    #[test]
+    fn notes_dir_sits_beside_live_chunks() {
+        assert_eq!(
+            notes_dir_beside(Path::new("output/live_chunks")),
+            Path::new("output/notes")
+        );
+        assert_eq!(
+            notes_dir_beside(Path::new("/tmp/app/live_chunks")),
+            Path::new("/tmp/app/notes")
+        );
+    }
+
+    #[test]
+    fn both_sides_close_as_mic_then_system_and_never_as_both() {
+        let cfg = EndpointConfig {
+            chunk_duration_ms: 1_000,
+            hangover_ms: 1_000,
+            min_speech_ms: 200,
+            max_utterance_ms: 15_000,
+        };
+        assert!(SideCapture::new(AudioSource::Both).is_none());
+        let mut mic = SideCapture::new(AudioSource::Mic).expect("mic");
+        let mut system = SideCapture::new(AudioSource::System).expect("system");
+        let speech = [0.2_f32; 8];
+        let silence = [0.0_f32; 8];
+        assert!(matches!(
+            accept_frame(&mut mic, &speech, true, &cfg),
+            FrameOutcome::Continue
+        ));
+        assert!(matches!(
+            accept_frame(&mut mic, &silence, false, &cfg),
+            FrameOutcome::Utterance { .. }
+        ));
+        assert_eq!(mic.source, AudioSource::Mic);
+        assert!(matches!(
+            accept_frame(&mut system, &speech, true, &cfg),
+            FrameOutcome::Continue
+        ));
+        assert!(matches!(
+            accept_frame(&mut system, &silence, false, &cfg),
+            FrameOutcome::Utterance { .. }
+        ));
+        assert_eq!(system.source, AudioSource::System);
+    }
+
+    #[test]
+    fn both_stop_signal_drops_each_open_side() {
+        let cfg = EndpointConfig {
+            chunk_duration_ms: 1_000,
+            hangover_ms: 1_000,
+            min_speech_ms: 200,
+            max_utterance_ms: 15_000,
+        };
+        let mut mic = EndpointState::new();
+        let mut system = EndpointState::new();
+        endpoint::advance(&mut mic, true, &cfg);
+        endpoint::advance(&mut system, true, &cfg);
+        assert_eq!(
+            stop_flush(&mic, &cfg, 16_000, StopCause::StopSignal),
+            StopFlush::Drop
+        );
+        assert_eq!(
+            stop_flush(&system, &cfg, 16_000, StopCause::StopSignal),
+            StopFlush::Drop
+        );
+        assert!(matches!(
+            stop_flush(&mic, &cfg, 16_000, StopCause::TimerExpired),
+            StopFlush::Speak { .. }
+        ));
+    }
+
+    #[test]
+    fn both_notes_write_you_then_remote_before_the_session_ends() {
+        let dir = fresh_dir("both-notes");
+        let mic = dir.join("mic.wav");
+        let remote = dir.join("remote.wav");
+        write_chunk_wav(&mic, &[0.2_f32; 16_000], 1, 16_000).expect("mic wav");
+        write_chunk_wav(&remote, &[0.2_f32; 16_000], 1, 16_000).expect("remote wav");
+        let notes_dir = dir.join("notes");
+        let phase = AtomicUsize::new(0);
+        let notes_for_callback = notes_dir.clone();
+        let config = AppRuntimeConfig {
+            mode: AppMode::Notes,
+            audio_source: AudioSource::Both,
+            transcription_provider: "mock-local".to_string(),
+            ..AppRuntimeConfig::default()
+        };
+        let path = run_notes_files(
+            &config,
+            &notes_dir,
+            &[(&mic, AudioSource::Mic), (&remote, AudioSource::System)],
+            |event| {
+                if let AppEvent::Transcript(transcript) = &event {
+                    assert_ne!(transcript.source, AudioSource::Both);
+                    let file = std::fs::read_dir(&notes_for_callback)
+                        .expect("notes dir")
+                        .filter_map(|entry| entry.ok())
+                        .map(|entry| entry.path())
+                        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+                        .expect("a notes file exists before the session ends");
+                    let text = std::fs::read_to_string(&file).expect("notes text");
+                    match transcript.source {
+                        AudioSource::Mic => {
+                            assert!(text.contains("[You]:"), "{text}");
+                            assert!(!text.contains("[Remote]:"), "{text}");
+                            assert_eq!(phase.load(Ordering::SeqCst), 0);
+                            phase.store(1, Ordering::SeqCst);
+                        }
+                        AudioSource::System => {
+                            let you = text.find("[You]:").expect("you line still there");
+                            let remote_at = text.find("[Remote]:").expect("remote line");
+                            assert!(you < remote_at, "{text}");
+                            phase.store(2, Ordering::SeqCst);
+                        }
+                        AudioSource::Both => panic!("an utterance stored Both"),
+                    }
+                }
+                if matches!(event, AppEvent::StatusChanged(AppStatus::Stopped)) {
+                    assert_eq!(
+                        phase.load(Ordering::SeqCst),
+                        2,
+                        "both lines are on disk before the session ends"
+                    );
+                }
+            },
+        )
+        .expect("both notes");
+
+        let body = std::fs::read_to_string(&path).expect("final notes");
+        assert!(body.contains("mock transcript for mic.wav"), "{body}");
+        assert!(body.contains("mock transcript for remote.wav"), "{body}");
+        assert!(!body.contains("Both"), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1905,7 +2965,6 @@ mod tests {
             process_mode: None,
             synthesizer: None,
             transcript_only: true,
-            audio_source: AudioSource::Mic,
             on_event: &|event| events.lock().expect("events").push(event),
             output_dir: &dir,
             sample_rate: 16_000,
@@ -1926,8 +2985,23 @@ mod tests {
         );
         let mut pending = vec![0.2_f32; 16_000];
         let mut index = 0;
-        stop_live_session(&stages, None, &state, &cfg, &mut pending, &mut index, true)
-            .expect("notes shutdown");
+        stop_live_session(
+            &stages,
+            None,
+            &state,
+            &cfg,
+            &mut pending,
+            &mut index,
+            SessionEnd {
+                stop_requested: true,
+                note: UtteranceNote {
+                    source: AudioSource::Mic,
+                    notes: None,
+                    elapsed: Duration::from_secs(0),
+                },
+            },
+        )
+        .expect("notes shutdown");
 
         let events = events.lock().expect("events");
         assert!(
@@ -1963,6 +3037,51 @@ mod tests {
     }
 
     #[test]
+    fn stop_flush_transcribes_you_and_remote() {
+        let stop = AtomicBool::new(true);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
+        let provider = MockLocalProvider::new();
+        assert!(transcribe_stop(Some(&live_stop), true).is_none());
+        for (source, who) in [
+            (AudioSource::Mic, TranscriptSpeaker::You),
+            (AudioSource::System, TranscriptSpeaker::Remote),
+        ] {
+            let text = provider
+                .transcribe("side.wav", transcribe_stop(Some(&live_stop), true))
+                .expect("a notes flush transcribes")
+                .expect("the kept side has a transcript");
+            let event = build_transcript_event(1, text, "mock-local".into(), true, 1_000, source)
+                .expect("mic and system are sides");
+            let AppEvent::Transcript(transcript) = event else {
+                panic!("expected a transcript");
+            };
+            assert_eq!(transcript.speaker, who);
+        }
+    }
+
+    #[test]
+    fn wav_session_dir_is_not_the_notes_file_dir() {
+        let parent = fresh_dir("layout");
+        let chunks = parent.join("live_chunks");
+        std::fs::create_dir(&chunks).expect("chunks");
+        let session = notes_session_dir(&chunks).expect("session dir");
+        let notes = notes_dir_beside(&chunks);
+        assert!(session.starts_with(&chunks));
+        assert_ne!(session, notes);
+        assert!(!session.starts_with(&notes));
+        assert!(
+            session
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("session-"))
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
     fn notes_file_provider_failure_returns_an_error() {
         struct FailingProvider;
         impl crate::transcription::LocalTranscriptionProvider for FailingProvider {
@@ -1981,9 +3100,16 @@ mod tests {
         let dir = fresh_dir("file-fail");
         let wav = write_one_second_wav(&dir);
         let events = std::sync::Mutex::new(Vec::new());
-        let err = run_notes_file_with(&notes_config(), &wav, &FailingProvider, None, |event| {
-            events.lock().expect("events").push(event);
-        })
+        let err = run_notes_file_with(
+            &notes_config(),
+            &dir,
+            &[(&wav, AudioSource::Mic)],
+            &FailingProvider,
+            None,
+            |event| {
+                events.lock().expect("events").push(event);
+            },
+        )
         .expect_err("a provider failure must fail the one-shot command");
         assert!(
             err.to_string().contains("connection refused"),
@@ -2018,7 +3144,7 @@ mod tests {
             let frames = rate as usize / 10;
             let samples = vec![0.2_f32; frames * channels as usize];
             write_chunk_wav(&path, &samples, channels, rate).expect("wav");
-            let result = run_notes_file(&notes_config(), &path, |_| {});
+            let result = run_notes_file(&notes_config(), &path, &dir, |_| {});
             if ok {
                 assert!(result.is_ok(), "{name} must be accepted, got: {result:?}");
             } else {
@@ -2089,11 +3215,16 @@ mod tests {
         let events = std::sync::Mutex::new(Vec::new());
         let live_stop = LiveStop {
             signal: &stop,
-            worker_exe: std::path::Path::new("unused"),
+            worker_exe: Path::new("unused"),
         };
-        run_notes_file_with(&config, &wav, &provider, Some(&live_stop), |event| {
-            events.lock().expect("events").push(event)
-        })
+        run_notes_file_with(
+            &config,
+            &dir,
+            &[(&wav, AudioSource::Mic)],
+            &provider,
+            Some(&live_stop),
+            |event| events.lock().expect("events").push(event),
+        )
         .expect("file run returns after stop");
 
         assert!(
@@ -2170,5 +3301,84 @@ mod tests {
             pulls.load(Ordering::Relaxed) >= 2,
             "the never-draining source should have been pulled more than once"
         );
+    }
+
+    #[test]
+    fn side_drain_stops_before_the_next_pull() {
+        let stop = AtomicBool::new(false);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
+        let limit = SessionLimit {
+            started: Instant::now(),
+            total_duration: None,
+            should_stop: Some(&live_stop),
+        };
+        let mut pulls = 0_usize;
+        drain_side_until_session_ends(
+            || {
+                pulls += 1;
+                Some(vec![0.0; 4])
+            },
+            &limit,
+            |_| {
+                stop.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("drain");
+        assert_eq!(pulls, 1, "Stop must be noticed before the next pull");
+    }
+
+    #[test]
+    fn both_sides_must_name_two_devices() {
+        assert!(both_sides_share_one_device("BlackHole 2ch", "blackhole 2ch").is_some());
+        assert!(both_sides_share_one_device("MacBook Microphone", "BlackHole 2ch").is_none());
+    }
+
+    #[test]
+    fn discard_blocked_capture_waits_only_for_the_remaining_tail() {
+        let mut gate = HalfDuplexGate::with_default_tail();
+        gate.begin_speaking();
+        gate.end_speaking();
+        let mut waits = Vec::new();
+        let mut clears = 0_usize;
+        discard_blocked_capture_with(
+            &mut gate,
+            Duration::from_millis(1_000),
+            1_000,
+            || false,
+            |wait| waits.push(wait),
+            || clears += 1,
+        );
+        assert_eq!(waits, vec![Duration::from_millis(250)]);
+        assert_eq!(clears, 1, "the clear covers the tail wait, not a later one");
+        assert!(gate.drain_allowed());
+    }
+
+    #[test]
+    fn discard_blocked_capture_steps_a_long_tail_by_the_tick() {
+        let mut gate = HalfDuplexGate::new(250);
+        gate.begin_speaking();
+        gate.end_speaking();
+        let mut waits = Vec::new();
+        discard_blocked_capture_with(
+            &mut gate,
+            Duration::from_millis(100),
+            1_000,
+            || false,
+            |wait| waits.push(wait),
+            || {},
+        );
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+            ]
+        );
+        assert!(gate.drain_allowed());
     }
 }

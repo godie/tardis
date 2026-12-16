@@ -96,6 +96,16 @@ pub fn open_private_append(path: &Path) -> io::Result<fs::File> {
     open_restricted(options, path)
 }
 
+/// Create `path` owner-only for reading and appending. Fails if it exists.
+///
+/// A new notes session uses this so it cannot append to a file a previous
+/// session already owns.
+pub fn open_private_create_new(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create_new(true);
+    open_restricted(options, path)
+}
+
 /// Apply the creation mode before the file exists, then tighten the handle
 /// for the case where the file already existed.
 fn open_restricted(options: fs::OpenOptions, path: &Path) -> io::Result<fs::File> {
@@ -313,6 +323,31 @@ mod tests {
         open_private_append(&path).expect("reopen");
 
         assert_eq!(mode(&path), 0o600);
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_create_new_is_owner_only() {
+        let root = fresh_temp_dir("create_new_mode");
+        let path = root.join("notes.md");
+
+        drop(open_private_create_new(&path).expect("created"));
+
+        assert_eq!(mode(&path), 0o600);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn open_private_create_new_leaves_an_existing_file_unchanged() {
+        let root = fresh_temp_dir("create_new_exists");
+        let path = root.join("notes.md");
+        fs::write(&path, b"keep\n").expect("seed");
+
+        let err = open_private_create_new(&path).expect_err("the file already exists");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).expect("unchanged"), b"keep\n");
         cleanup(&root);
     }
 }

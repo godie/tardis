@@ -25,8 +25,10 @@ use crate::processor::processor::Output;
 /// * `is_final` — `true` for terminal outputs of a chunk.
 /// * `duration_ms` — length of the captured audio in milliseconds;
 ///   `0` when the flow is synthetic and no audio was captured.
-/// * `source` — capture device this line came from. The speaker is
-///   derived from it (`Mic` → `You`, `System` → `Remote`).
+/// * `source` — capture side this line came from (`Mic` or `System`).
+///   The speaker is derived from it (`Mic` → `You`, `System` → `Remote`).
+///   `Both` is a session mode. It is not a side, so this returns `Err`
+///   instead of building an event.
 pub fn build_transcript_event(
     chunk_index: usize,
     text: String,
@@ -34,16 +36,19 @@ pub fn build_transcript_event(
     is_final: bool,
     duration_ms: u64,
     source: AudioSource,
-) -> AppEvent {
-    AppEvent::Transcript(AppTranscriptEvent {
+) -> Result<AppEvent, &'static str> {
+    let Some(speaker) = TranscriptSpeaker::from_audio_source(source) else {
+        return Err("an utterance source must be mic or system, not both");
+    };
+    Ok(AppEvent::Transcript(AppTranscriptEvent {
         chunk_index,
         text,
         provider,
         is_final,
         duration_ms,
         source,
-        speaker: TranscriptSpeaker::from_audio_source(source),
-    })
+        speaker,
+    }))
 }
 
 /// Build an [`AppEvent::Output`] from the raw fields.
@@ -124,7 +129,8 @@ mod tests {
             true,
             0,
             AudioSource::Mic,
-        );
+        )
+        .expect("the microphone is a capture side");
         assert!(matches!(e, AppEvent::Transcript(_)));
     }
 
@@ -137,7 +143,8 @@ mod tests {
             true,
             1_500,
             AudioSource::Mic,
-        );
+        )
+        .expect("the microphone is a capture side");
         if let AppEvent::Transcript(t) = &e {
             assert_eq!(t.chunk_index, 7);
         } else {
@@ -154,7 +161,8 @@ mod tests {
             true,
             2_000,
             AudioSource::Mic,
-        );
+        )
+        .expect("the microphone is a capture side");
         if let AppEvent::Transcript(t) = &e {
             assert_eq!(t.provider, "local-whisper");
         } else {
@@ -171,7 +179,8 @@ mod tests {
             false,
             0,
             AudioSource::Mic,
-        );
+        )
+        .expect("the microphone is a capture side");
         if let AppEvent::Transcript(t) = &e {
             assert!(!t.is_final);
         } else {
@@ -188,7 +197,8 @@ mod tests {
             true,
             4_320,
             AudioSource::Mic,
-        );
+        )
+        .expect("the microphone is a capture side");
         if let AppEvent::Transcript(t) = &e {
             assert_eq!(t.duration_ms, 4_320);
         } else {
@@ -205,7 +215,8 @@ mod tests {
             true,
             0,
             AudioSource::Mic,
-        );
+        )
+        .expect("the microphone is a capture side");
         let system = build_transcript_event(
             1,
             "hi".to_string(),
@@ -213,7 +224,8 @@ mod tests {
             true,
             0,
             AudioSource::System,
-        );
+        )
+        .expect("system audio is a capture side");
         match mic {
             AppEvent::Transcript(t) => {
                 assert_eq!(t.source, AudioSource::Mic);
@@ -221,6 +233,18 @@ mod tests {
             }
             other => panic!("expected Transcript, got {other:?}"),
         }
+        let rejected = build_transcript_event(
+            1,
+            "hi".to_string(),
+            "p".to_string(),
+            true,
+            0,
+            AudioSource::Both,
+        );
+        assert_eq!(
+            rejected,
+            Err("an utterance source must be mic or system, not both")
+        );
         match system {
             AppEvent::Transcript(t) => {
                 assert_eq!(t.source, AudioSource::System);

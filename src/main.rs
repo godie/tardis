@@ -13,7 +13,7 @@
 //!   cargo run -- mock-transcribe-file <path> -> read a saved WAV from disk, run MockTranscriber on it
 //!   cargo run -- mock-translate        -> 10 s of mic, mock transcript + mock translation per chunk (en -> es)
 //!   cargo run -- local-transcribe-file [--provider <name>] <path> -> send a WAV file to a LocalTranscriptionProvider (default local-whisper)
-//!   cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] -> utterance-by-utterance live transcription (defaults: mock-local, mock, mock, mic, translate). `--mode notes` transcribes and stops. `--file` runs that path on one WAV and does not open a microphone.
+//!   cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system|both] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] [--remote-file <wav>] -> utterance-by-utterance live transcription (defaults: mock-local, mock, mock, mic, translate). `--mode notes` transcribes and stops, writing one notes file per session. `--file` runs that path on one WAV and does not open a microphone. `--source both` captures the microphone and system audio; with `--file` and `--remote-file` it does that from two WAVs and does not open a device.
 //!   cargo run -- say-text "<text>"  -> speak one line through the local Piper TTS server + the real output device (needs Docker + a sound device)
 //!   cargo run -- llm-translate-text "<text>"                 -> one real LLM round-trip, no mic (needs the LLM server)
 //!   cargo run -- settings-default                           -> print the default AppRuntimeConfig as pretty JSON
@@ -87,7 +87,7 @@ fn main() -> Result<()> {
         Some(other) => {
             eprintln!("Unknown mode: {other}");
             eprintln!(
-                "Usage: cargo run [-- devices [--output] [--source mic|system] | -- mic | -- mic-5s | -- record-5s | -- chunk-test | -- mock-transcribe | -- save-chunks-test | -- mock-transcribe-file <path> | -- mock-translate | -- local-transcribe-file [--provider <name>] <path> | -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] | -- say-text \"<text>\" | -- llm-translate-text \"<text>\" | -- app-mock-flow | -- mock-voice-flow | -- utterance-test | -- session-export-demo | -- settings-default | -- settings-validate <path>]"
+                "Usage: cargo run [-- devices [--output] [--source mic|system] | -- mic | -- mic-5s | -- record-5s | -- chunk-test | -- mock-transcribe | -- save-chunks-test | -- mock-transcribe-file <path> | -- mock-translate | -- local-transcribe-file [--provider <name>] <path> | -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system|both] [--input-device <id>] [--mode translate|respond|notes] [--file <wav>] [--remote-file <wav>] | -- say-text \"<text>\" | -- llm-translate-text \"<text>\" | -- app-mock-flow | -- mock-voice-flow | -- utterance-test | -- session-export-demo | -- settings-default | -- settings-validate <path>]"
             );
             std::process::exit(2);
         }
@@ -128,9 +128,10 @@ fn run_devices() -> Result<()> {
         i += 1;
     }
 
-    if output_only && audio_source == AudioSource::System {
+    if output_only && matches!(audio_source, AudioSource::System | AudioSource::Both) {
         return Err(anyhow!(
-            "--output lists playback devices; --source system lists capture devices. Pick one."
+            "--output lists playback devices; --source {} lists capture devices. Pick one.",
+            audio_source.as_label()
         ));
     }
     if output_only {
@@ -141,6 +142,9 @@ fn run_devices() -> Result<()> {
     match audio_source {
         AudioSource::Mic => audio::devices::print_device_info(&host),
         AudioSource::System => audio::devices::print_system_devices(&host),
+        AudioSource::Both => Err(anyhow!(
+            "--source both captures the microphone and system audio together; devices lists one source. Pass mic or system."
+        )),
     }
 }
 
@@ -376,17 +380,20 @@ fn run_mock_voice_flow() -> Result<()> {
     let mut events: Vec<AppEvent> = Vec::with_capacity(3);
 
     // 1. Transcript (capture + transcribe).
-    events.push(build_transcript_event(
-        1,
-        transcript_text.to_string(),
-        config.transcription_provider.clone(),
-        true,
-        // Synthetic text: this flow never captured audio.
-        0,
-        // No capture device. The host microphone is the attribution a
-        // text-only flow has always had.
-        AudioSource::Mic,
-    ));
+    events.push(
+        build_transcript_event(
+            1,
+            transcript_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            // No capture device. The host microphone is the attribution a
+            // text-only flow has always had.
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
 
     // 2. Process (translate mode; `build_processor` dispatch).
     let output = processor
@@ -485,15 +492,18 @@ fn run_session_export_demo() -> Result<()> {
     let output = processor
         .process(second_text, &mode)?
         .ok_or_else(|| anyhow!("mock processor returned no output for a non-empty transcript"))?;
-    events.push(build_transcript_event(
-        2,
-        second_text.to_string(),
-        config.transcription_provider.clone(),
-        true,
-        // Synthetic text: this flow never captured audio.
-        0,
-        AudioSource::Mic,
-    ));
+    events.push(
+        build_transcript_event(
+            2,
+            second_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
     events.push(build_output_event(2, &output));
     events.extend(service.stop_listening());
 
@@ -684,8 +694,10 @@ fn run_mock_translate() -> Result<()> {
 /// to speak replies through the local Piper TTS server and the real
 /// output device, optionally `--device <substring>` to pick it.
 /// `--mode notes` transcribes each utterance and stops: no processor,
-/// no synthesizer, no playback. `--file <wav>` runs that notes path on
-/// one file and does not open a capture device.
+/// no synthesizer, no playback. Each notes session writes a new file
+/// under `output/notes`. `--file <wav>` runs that notes path on one
+/// file and does not open a capture device. `--source both` with
+/// `--file` and `--remote-file` writes both sides from WAVs.
 ///
 /// The CLI builds the [`AppRuntimeConfig`] itself and calls the
 /// canonical driver, the same one the Tauri shell uses.
@@ -708,6 +720,7 @@ fn run_live_local_transcribe() -> Result<()> {
     let mut requested_mode = RequestedMode::Translate;
     let mut dry_run = false;
     let mut wav_file: Option<String> = None;
+    let mut remote_file: Option<String> = None;
     let mut source_was_set = false;
 
     // [0] = binary path, [1] = "live-local-transcribe"; start at [2].
@@ -730,6 +743,12 @@ fn run_live_local_transcribe() -> Result<()> {
             player_device = Some(value.trim().to_string());
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--mode", "notes")? {
             requested_mode = parse_requested_mode(&value)?;
+        } else if let Some(value) = flag_value(arg, &args, &mut i, "--remote-file", "<wav>")? {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(anyhow!("--remote-file requires a WAV path"));
+            }
+            remote_file = Some(trimmed.to_string());
         } else if let Some(value) = flag_value(arg, &args, &mut i, "--file", "<wav>")? {
             let trimmed = value.trim();
             if trimmed.is_empty() {
@@ -742,7 +761,7 @@ fn run_live_local_transcribe() -> Result<()> {
             dry_run = true;
         } else {
             return Err(anyhow!(
-                "unexpected argument: {arg}\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system] [--input-device <id>] [--device <output device>] [--mode translate|respond|notes] [--host <name>] [--dry-run] [--file <wav>]"
+                "unexpected argument: {arg}\nUsage: cargo run -- live-local-transcribe [--provider <name>] [--processor <name>] [--synthesizer <name>] [--source mic|system|both] [--input-device <id>] [--device <output device>] [--mode translate|respond|notes] [--host <name>] [--dry-run] [--file <wav>] [--remote-file <wav>]"
             ));
         }
         i += 1;
@@ -760,10 +779,26 @@ fn run_live_local_transcribe() -> Result<()> {
             "--file is the no-microphone path for --mode notes; drop --file or pass --mode notes"
         ));
     }
-    if wav_file.is_some() && (source_was_set || input_device.is_some()) {
+    if remote_file.is_some() && wav_file.is_none() {
         return Err(anyhow!(
-            "--file reads one WAV and does not open a capture device; drop --source and --input-device"
+            "--remote-file needs --file for the microphone side"
         ));
+    }
+    if remote_file.is_some() && audio_source != AudioSource::Both {
+        return Err(anyhow!("--remote-file is only for --source both"));
+    }
+    if remote_file.is_some() && !matches!(requested_mode, RequestedMode::Notes) {
+        return Err(anyhow!(
+            "--remote-file is the no-device path for --mode notes"
+        ));
+    }
+    if let Err(message) = reject_capture_flags_on_a_file_run(
+        wav_file.is_some(),
+        remote_file.is_some(),
+        source_was_set,
+        input_device.is_some(),
+    ) {
+        return Err(anyhow!(message));
     }
     let mode = match requested_mode {
         RequestedMode::Respond => AppMode::Respond {
@@ -810,13 +845,29 @@ fn run_live_local_transcribe() -> Result<()> {
         signal: &stop,
         worker_exe: &worker_exe,
     };
+    let notes_dir = std::path::Path::new(config::NOTES_DIR);
+    if let (Some(mic_path), Some(remote_path)) = (wav_file.as_deref(), remote_file.as_deref()) {
+        return transcription::live_local::run_notes_files_with_stop(
+            &config,
+            notes_dir,
+            &[
+                (std::path::Path::new(mic_path), AudioSource::Mic),
+                (std::path::Path::new(remote_path), AudioSource::System),
+            ],
+            Some(&live_stop),
+            print_live_event,
+        )
+        .map(|_| ());
+    }
     if let Some(path) = wav_file {
         return transcription::live_local::run_notes_file_with_stop(
             &config,
             std::path::Path::new(&path),
+            notes_dir,
             Some(&live_stop),
             print_live_event,
-        );
+        )
+        .map(|_| ());
     }
     transcription::live_local::run_live_local_transcription_with_config_and_events(
         config,
@@ -992,10 +1043,30 @@ fn run_local_transcribe_file() -> Result<()> {
 
 // ===== Unit tests ========================================================
 
+/// `--file` never opens a capture device, including the two-WAV both path.
+/// A single file also rejects `--source`, because that path has one side.
+fn reject_capture_flags_on_a_file_run(
+    has_wav: bool,
+    has_remote: bool,
+    source_was_set: bool,
+    has_input_device: bool,
+) -> Result<(), &'static str> {
+    if has_wav && !has_remote && (source_was_set || has_input_device) {
+        return Err(
+            "--file reads one WAV and does not open a capture device; drop --source and --input-device",
+        );
+    }
+    if has_wav && has_input_device {
+        return Err("--file does not open a capture device; drop --input-device");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::RequestedMode;
     use super::parse_requested_mode;
+    use super::reject_capture_flags_on_a_file_run;
 
     #[test]
     fn parse_requested_mode_accepts_notes() {
@@ -1007,6 +1078,21 @@ mod tests {
             parse_requested_mode("NOTES").unwrap(),
             RequestedMode::Notes
         ));
+    }
+
+    #[test]
+    fn two_file_notes_rejects_an_input_device() {
+        let err = reject_capture_flags_on_a_file_run(true, true, true, true).unwrap_err();
+        assert!(err.contains("--input-device"), "got: {err}");
+        assert!(reject_capture_flags_on_a_file_run(true, true, true, false).is_ok());
+    }
+
+    #[test]
+    fn one_file_notes_rejects_source_and_input_device() {
+        let err = reject_capture_flags_on_a_file_run(true, false, false, true).unwrap_err();
+        assert!(err.contains("--input-device"), "got: {err}");
+        let err = reject_capture_flags_on_a_file_run(true, false, true, false).unwrap_err();
+        assert!(err.contains("--source"), "got: {err}");
     }
 
     #[test]
