@@ -80,3 +80,37 @@ jobs:
 
       - name: run playwright tests
         run: npm run test:e2e
+
+  smells:
+    name: smells (new or worse vs base)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SMELLS_REV: ddd41d7f063c66b147837cdd87ae4d3f96a2fb2a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: cache smells binary
+        id: smells-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/smells
+          key: smells-${{ runner.os }}-${{ env.SMELLS_REV }}
+
+      - name: install smells
+        if: steps.smells-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/mindful-time/smells --rev "$SMELLS_REV"
+
+      - name: smells check
+        run: smells check --policy quality-policy.json --base ${{ github.event.pull_request.base.sha }} --no-prompt
+
+      - name: show findings
+        if: failure()
+        run: cat smells-findings.log

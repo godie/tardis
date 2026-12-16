@@ -372,6 +372,11 @@ A finding you decide not to fix belongs in the PR body with the reason.
    the gate. Re-check the CI run after pushing (or update the local
    toolchain from CI's version) before reporting the PR done — a new lint
    error in CI on the same code is a gate miss, not a review finding.
+   For Rust changes, also run
+   `smells check --policy quality-policy.json --base origin/master` and fix
+   every `blocking` finding (details in `smells-findings.log`). Exit 2 means
+   the scan is incomplete, not clean. Do not add `smells: ignore[...]` just to
+   pass; CI runs the same check.
 2. **Prose pass** with the `no-ai-slop` skill: PR body, commit messages, and
    the doc comments this PR adds. Cut em-dash asides, bold mid-sentence,
    tables that carry three bullets, and claims the diff does not support.
