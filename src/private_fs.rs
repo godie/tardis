@@ -74,6 +74,18 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
     open_restricted(options, path)
 }
 
+/// Create a new owner-only file without following or truncating an existing entry.
+pub(crate) fn create_new_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(OWNER_ONLY_FILE);
+    }
+    options.open(path)
+}
+
 /// Open `path` owner-only for reading and appending, creating it if needed.
 ///
 /// Read access is part of the contract: the history writer walks the tail
@@ -81,6 +93,16 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
 pub fn open_private_append(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).append(true).create(true);
+    open_restricted(options, path)
+}
+
+/// Create `path` owner-only for reading and appending. Fails if it exists.
+///
+/// A new notes session uses this so it cannot append to a file a previous
+/// session already owns.
+pub fn open_private_create_new(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create_new(true);
     open_restricted(options, path)
 }
 
@@ -115,13 +137,13 @@ fn restrict_dir(_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn restrict_handle(file: &fs::File) -> io::Result<()> {
+pub(crate) fn restrict_handle(file: &fs::File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     file.set_permissions(fs::Permissions::from_mode(OWNER_ONLY_FILE))
 }
 
 #[cfg(not(unix))]
-fn restrict_handle(_file: &fs::File) -> io::Result<()> {
+pub(crate) fn restrict_handle(_file: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
@@ -301,6 +323,31 @@ mod tests {
         open_private_append(&path).expect("reopen");
 
         assert_eq!(mode(&path), 0o600);
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_create_new_is_owner_only() {
+        let root = fresh_temp_dir("create_new_mode");
+        let path = root.join("notes.md");
+
+        drop(open_private_create_new(&path).expect("created"));
+
+        assert_eq!(mode(&path), 0o600);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn open_private_create_new_leaves_an_existing_file_unchanged() {
+        let root = fresh_temp_dir("create_new_exists");
+        let path = root.join("notes.md");
+        fs::write(&path, b"keep\n").expect("seed");
+
+        let err = open_private_create_new(&path).expect_err("the file already exists");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).expect("unchanged"), b"keep\n");
         cleanup(&root);
     }
 }

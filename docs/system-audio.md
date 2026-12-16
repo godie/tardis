@@ -1,9 +1,10 @@
 # System audio capture
 
 `--source system` captures audio that the host is playing (a call, a video,
-a stream) instead of the microphone. The rest of the five-stage loop is
-unchanged: endpointing, transcription, processing, synthesis and playback
-run the same way.
+a stream) instead of the microphone. `--source both` captures that loopback
+and the microphone in the same session; each utterance keeps the side it
+came from. The rest of the five-stage loop is unchanged: endpointing,
+transcription, processing, synthesis and playback run the same way.
 
 The source is part of the session config:
 
@@ -12,8 +13,10 @@ The source is part of the session config:
 ```
 
 `mic` is the default, so a `runtime.json` written before this field existed
-still loads. The CLI selects the source with `--source mic|system`; the
-Tauri shell stores the same field in `runtime.json`.
+still loads. The CLI selects the source with `--source mic|system|both`.
+`runtime.json` stores the same field. The shell's source control offers
+`mic`, `system`, and `both`. With `both`, the input control selects the
+microphone and system audio is the first loopback device.
 
 ## macOS (supported in this release)
 

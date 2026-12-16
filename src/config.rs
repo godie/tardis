@@ -66,6 +66,11 @@ pub const DEFAULT_CHUNKS_DIR: &str = "output/chunks";
 /// a developer is debugging and duplicate the choice the desktop shell owns.
 pub const LIVE_CHUNKS_DIR: &str = "output/live_chunks";
 
+/// Directory the CLI writes one Markdown file per notes session into.
+/// Sits beside [`LIVE_CHUNKS_DIR`]. The desktop shell uses the same
+/// sibling of its live-chunk directory, under the per-user app-data path.
+pub const NOTES_DIR: &str = "output/notes";
+
 /// Default source language code passed to translation pipelines
 /// (BCP-47-ish, lowercase).
 pub const DEFAULT_SOURCE_LANGUAGE: &str = "en";
