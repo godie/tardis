@@ -69,3 +69,19 @@ inventing scope · leave no mess behind.
 ```bash
 scripts/install-agent-trigger.sh remove
 ```
+
+
+## Optional PR review tick
+
+The remote dispatcher also invokes `scripts/agent-pr-review.sh`. Set
+`TARDIS_REVIEW_MODEL` and `TARDIS_REVIEW_API_KEY` in the trusted box
+configuration to enable it. The box needs `gh`, `jq`, `curl` and Linux
+`flock`. Enable it only if the repository's code may be sent to OpenAI.
+
+The tick selects the oldest open, non-draft PR labeled
+`ready-for-agent-review` and sends its diff to the API without tools.
+The script posts the result as a single comment review for the selected
+commit. It removes the label only after confirming publication and
+skips a repeat post for the same commit. Errors leave the label in place.
+Empty diffs or diffs over 90 KB need manual review: remove the label to
+unblock the queue.

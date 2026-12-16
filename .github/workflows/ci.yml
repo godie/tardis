@@ -53,6 +53,9 @@ jobs:
       - name: skills installer tests
         run: sh scripts/install-skills.test.sh
 
+      - name: PR review tick tests
+        run: sh scripts/agent-pr-review.test.sh
+
   ui-tests:
     name: playwright ui tests
     runs-on: ubuntu-latest
