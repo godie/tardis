@@ -331,6 +331,26 @@ fn stop_cause_for(stop_requested: bool, transcript_only: bool) -> StopCause {
     }
 }
 
+/// Translate and respond drop a transcript that arrives after Stop, so
+/// shutdown does not start another model request. Notes keeps it.
+fn drop_transcript_after_stop(transcript_only: bool, stop_requested: bool) -> bool {
+    !transcript_only && stop_requested
+}
+
+/// Delete a translate/respond utterance WAV. Notes keeps the file.
+fn release_utterance_wav(keep: bool, path: &Path, index: usize) {
+    if keep {
+        return;
+    }
+    if let Err(err) = fs::remove_file(path) {
+        eprintln!(
+            "{} warning: could not delete temp WAV {}: {err}",
+            live_utterance_status_message(index, "cleanup"),
+            path.display(),
+        );
+    }
+}
+
 // ===== CPAL-driven runner ================================================
 
 /// Run live chunk-by-chunk local transcription, routing each
@@ -977,7 +997,10 @@ where
         // Stop may race with a reply already in the pipe. Translate and
         // respond drop that turn so shutdown does not start another model
         // request. Notes keeps a transcript it already has.
-        if !self.transcript_only && self.should_stop.is_some_and(LiveStop::requested) {
+        if drop_transcript_after_stop(
+            self.transcript_only,
+            self.should_stop.is_some_and(LiveStop::requested),
+        ) {
             return false;
         }
         match result {
@@ -1217,6 +1240,7 @@ where
     if parts.is_empty() {
         anyhow::bail!("notes file path needs at least one WAV");
     }
+    let mut durations = Vec::with_capacity(parts.len());
     for (wav_path, source) in parts {
         if TranscriptSpeaker::from_audio_source(*source).is_none() {
             anyhow::bail!("a notes utterance source must be mic or system, not both");
@@ -1224,6 +1248,9 @@ where
         if !wav_path.is_file() {
             anyhow::bail!("no such WAV: {}", wav_path.display());
         }
+        // A bad file must fail before the notes file exists and before
+        // Listening, including a bad second file in a both-source run.
+        durations.push(notes_wav_duration_ms(wav_path)?);
     }
     println!("provider: {}", provider.name());
     println!("mode:    notes (transcript only; processor and synthesizer are not used)");
@@ -1236,10 +1263,9 @@ where
         on_event(AppEvent::StatusChanged(AppStatus::Stopped));
         return Ok(notes.path().to_path_buf());
     }
-    for (offset, (wav_path, source)) in parts.iter().enumerate() {
+    for (offset, ((wav_path, source), duration_ms)) in parts.iter().zip(durations).enumerate() {
         let index = offset + 1;
         println!("file:    {}", wav_path.display());
-        let duration_ms = notes_wav_duration_ms(wav_path)?;
         let wav_path_str = wav_path.to_string_lossy().to_string();
         match provider.transcribe(&wav_path_str, should_stop) {
             Ok(Some(text)) => {
@@ -1382,6 +1408,12 @@ impl SideCapture {
     }
 }
 
+/// Drop audio captured while this side was playing our own voice.
+fn abandon_open_side(side: &mut SideCapture) {
+    side.state.reset();
+    side.pending.clear();
+}
+
 enum FrameOutcome {
     Continue,
     Discard,
@@ -1518,9 +1550,17 @@ where
                 // An in-flight request still receives the flag.
                 let cancel = transcribe_stop(should_stop, process_mode.is_none());
                 let text = match provider.transcribe(&job.wav_path.to_string_lossy(), cancel) {
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        // No reply is coming, so this is the only chance
+                        // to delete a translate/respond temp WAV.
+                        release_utterance_wav(process_mode.is_none(), &job.wav_path, job.index);
+                        continue;
+                    }
                     Ok(Some(text)) => Ok(text),
-                    Err(_) if cancel.is_some_and(LiveStop::requested) => continue,
+                    Err(_) if cancel.is_some_and(LiveStop::requested) => {
+                        release_utterance_wav(process_mode.is_none(), &job.wav_path, job.index);
+                        continue;
+                    }
                     Err(err) => Err(err.to_string()),
                 };
                 let reply = TranscriptReply {
@@ -1622,14 +1662,16 @@ where
         let mut handle_reply = |reply: TranscriptReply| -> bool {
             // Notes keeps the WAV. Translate and respond only needed it
             // for the provider call.
-            if process_mode.is_some()
-                && let Err(err) = fs::remove_file(&reply.wav_path)
-            {
-                eprintln!(
-                    "{} warning: could not delete temp WAV {}: {err}",
-                    live_utterance_status_message(reply.index, "cleanup"),
-                    reply.wav_path.display(),
-                );
+            release_utterance_wav(process_mode.is_none(), &reply.wav_path, reply.index);
+            // Stop may race with a reply already in the pipe. The drain
+            // after the capture loop is exactly that race: translate and
+            // respond must not process, synthesize, or play it. Notes
+            // keeps a transcript it already has.
+            if drop_transcript_after_stop(
+                stages.transcript_only,
+                should_stop.is_some_and(LiveStop::requested),
+            ) {
+                return false;
             }
             match reply.text {
                 Ok(text) => stages.deliver_transcript(
@@ -1678,7 +1720,13 @@ where
                 }
                 thread::sleep(tick);
                 while let Ok(reply) = reply_rx.try_recv() {
-                    let _played = handle_reply(reply);
+                    if handle_reply(reply) {
+                        // Playback happened: the audio captured meanwhile
+                        // was our own voice, so an open utterance on
+                        // either side cannot span it.
+                        abandon_open_side(&mut mic_side);
+                        abandon_open_side(&mut system_side);
+                    }
                 }
                 drive(
                     &mut mic_side,
@@ -1730,7 +1778,10 @@ where
 
         drop(job_tx);
         while let Ok(reply) = reply_rx.recv() {
-            let _played = handle_reply(reply);
+            if handle_reply(reply) {
+                abandon_open_side(&mut mic_side);
+                abandon_open_side(&mut system_side);
+            }
         }
         let spoken = speaker.spoken;
         let spoken_ms = speaker.spoken_ms;
@@ -2510,6 +2561,77 @@ mod tests {
         )
         .expect_err("missing file");
         assert!(err.to_string().contains("no such WAV"), "got: {err}");
+    }
+
+    #[test]
+    fn run_notes_files_rejects_a_bad_second_wav_before_listening() {
+        let dir = fresh_dir("bad-second");
+        let good = write_one_second_wav(&dir);
+        let bad = dir.join("stereo.wav");
+        write_chunk_wav(&bad, &[0.2_f32; 32_000], 2, 16_000).expect("stereo wav");
+        let notes_dir = dir.join("notes");
+        let events = std::sync::Mutex::new(Vec::new());
+        let err = run_notes_files(
+            &notes_config(),
+            &notes_dir,
+            &[(&good, AudioSource::Mic), (&bad, AudioSource::System)],
+            |event| events.lock().expect("events").push(event),
+        )
+        .expect_err("a stereo file is not a notes WAV");
+        assert!(
+            err.to_string().contains("2 ch"),
+            "the error must name the file's channel count, got: {err}"
+        );
+        assert!(
+            events.lock().expect("events").is_empty(),
+            "a rejected file must not announce Listening"
+        );
+        assert!(
+            !notes_dir.exists(),
+            "a rejected file must not create the notes directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_utterance_wav_keeps_notes_and_deletes_translate() {
+        let dir = fresh_dir("wav-release");
+        let kept = dir.join("notes.wav");
+        let dropped = dir.join("translate.wav");
+        std::fs::write(&kept, b"wav").expect("notes wav");
+        std::fs::write(&dropped, b"wav").expect("translate wav");
+        release_utterance_wav(true, &kept, 1);
+        release_utterance_wav(false, &dropped, 2);
+        assert!(kept.is_file(), "notes keeps the utterance WAV");
+        assert!(!dropped.exists(), "translate deletes the temp WAV");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_transcript_after_stop_spares_notes() {
+        assert!(drop_transcript_after_stop(false, true));
+        assert!(!drop_transcript_after_stop(true, true));
+        assert!(!drop_transcript_after_stop(false, false));
+    }
+
+    #[test]
+    fn abandon_open_side_drops_pending_audio() {
+        let cfg = EndpointConfig {
+            chunk_duration_ms: 1_000,
+            hangover_ms: 1_000,
+            min_speech_ms: 200,
+            max_utterance_ms: 15_000,
+        };
+        let mut side = SideCapture::new(AudioSource::Mic).expect("mic");
+        assert!(matches!(
+            accept_frame(&mut side, &[0.2_f32; 8], true, &cfg),
+            FrameOutcome::Continue
+        ));
+        assert!(side.state.is_open());
+        assert!(!side.pending.is_empty());
+        abandon_open_side(&mut side);
+        assert!(!side.state.is_open());
+        assert!(side.pending.is_empty());
     }
 
     #[test]
