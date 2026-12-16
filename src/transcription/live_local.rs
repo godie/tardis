@@ -1319,13 +1319,13 @@ where
 /// Runs **after** playback returned (`end_speaking`) and after the caller
 /// cleared the buffer, so the only thing still blocking is the reverb tail.
 /// Anything captured during this window is thrown away too: it can be room
-/// reverb or the device's own output latency. Both capture buffers are
-/// cleared after each wait and again when the tail ends, so audio that
-/// arrived during the sleep is not the next utterance. Draining the playback backlog
-/// is deliberately not this function's job — that is `MicInput::clear`,
-/// because a single chunk can outlast the whole tail and the leftovers
-/// would then be transcribed as our own voice. The pure decision lives in
-/// [`crate::audio::gate::HalfDuplexGate::drain_allowed`].
+/// reverb or the device's own output latency. The wait is the remaining
+/// tail, not a whole capture tick: a 250 ms tail must not throw away the
+/// rest of a 1 s chunk. Both buffers are cleared only for that wait.
+/// Draining the playback backlog is deliberately not this function's job —
+/// that is `MicInput::clear`, because a single chunk can outlast the whole
+/// tail and the leftovers would then be transcribed as our own voice. The
+/// pure decision lives in [`crate::audio::gate::HalfDuplexGate::drain_allowed`].
 fn discard_blocked_capture(
     mic: &MicInput,
     chunk_size: usize,
@@ -1334,23 +1334,58 @@ fn discard_blocked_capture(
     gate: &mut HalfDuplexGate,
     also: Option<&MicInput>,
 ) {
-    while !gate.drain_allowed() {
-        if mic.next_chunk(chunk_size).is_some() {
-            gate.advance(captured_ms);
-        } else {
-            // Nothing buffered: wait one tick and let the tail elapse.
-            // `captured_ms` is 0 for a degenerate config, so fall back to
-            // the tick length to guarantee progress. A 250 ms tail and a
-            // 1 s tick finish in this one wait.
-            thread::sleep(tick);
-            gate.advance(captured_ms.max(tick.as_millis() as u64));
-        }
-        // The wait is when our own voice lands in the capture buffers.
-        // Clearing only before the sleep leaves that audio queued, and
-        // the next tick would transcribe it.
-        drop_capture_buffers(mic, also);
+    discard_blocked_capture_with(
+        gate,
+        tick,
+        captured_ms,
+        || mic.next_chunk(chunk_size).is_some(),
+        thread::sleep,
+        || drop_capture_buffers(mic, also),
+    );
+}
+
+/// How long to wait when the capture buffer is empty.
+///
+/// Never longer than the tail still left, and never longer than one tick.
+/// A zero tail still waits one millisecond so the loop cannot spin.
+fn tail_wait(tail_remaining_ms: u64, tick: Duration) -> Duration {
+    let tick = if tick.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        tick
+    };
+    if tail_remaining_ms == 0 {
+        return Duration::from_millis(1);
     }
-    drop_capture_buffers(mic, also);
+    Duration::from_millis(tail_remaining_ms).min(tick)
+}
+
+/// The loop [`discard_blocked_capture`] runs. Injected so a test can see
+/// the wait and the clears without a capture device.
+fn discard_blocked_capture_with(
+    gate: &mut HalfDuplexGate,
+    tick: Duration,
+    captured_ms: u64,
+    mut next_chunk: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+    mut clear: impl FnMut(),
+) {
+    while !gate.drain_allowed() {
+        if next_chunk() {
+            let step = if captured_ms == 0 {
+                tail_wait(gate.tail_remaining_ms(), tick).as_millis() as u64
+            } else {
+                captured_ms
+            };
+            gate.advance(step);
+            clear();
+        } else {
+            let wait = tail_wait(gate.tail_remaining_ms(), tick);
+            sleep(wait);
+            gate.advance(wait.as_millis() as u64);
+            clear();
+        }
+    }
 }
 
 fn drop_capture_buffers(mic: &MicInput, also: Option<&MicInput>) {
@@ -3300,5 +3335,50 @@ mod tests {
     fn both_sides_must_name_two_devices() {
         assert!(both_sides_share_one_device("BlackHole 2ch", "blackhole 2ch").is_some());
         assert!(both_sides_share_one_device("MacBook Microphone", "BlackHole 2ch").is_none());
+    }
+
+    #[test]
+    fn discard_blocked_capture_waits_only_for_the_remaining_tail() {
+        let mut gate = HalfDuplexGate::with_default_tail();
+        gate.begin_speaking();
+        gate.end_speaking();
+        let mut waits = Vec::new();
+        let mut clears = 0_usize;
+        discard_blocked_capture_with(
+            &mut gate,
+            Duration::from_millis(1_000),
+            1_000,
+            || false,
+            |wait| waits.push(wait),
+            || clears += 1,
+        );
+        assert_eq!(waits, vec![Duration::from_millis(250)]);
+        assert_eq!(clears, 1, "the clear covers the tail wait, not a later one");
+        assert!(gate.drain_allowed());
+    }
+
+    #[test]
+    fn discard_blocked_capture_steps_a_long_tail_by_the_tick() {
+        let mut gate = HalfDuplexGate::new(250);
+        gate.begin_speaking();
+        gate.end_speaking();
+        let mut waits = Vec::new();
+        discard_blocked_capture_with(
+            &mut gate,
+            Duration::from_millis(100),
+            1_000,
+            || false,
+            |wait| waits.push(wait),
+            || {},
+        );
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+            ]
+        );
+        assert!(gate.drain_allowed());
     }
 }
