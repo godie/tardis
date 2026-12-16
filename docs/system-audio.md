@@ -14,8 +14,9 @@ The source is part of the session config:
 
 `mic` is the default, so a `runtime.json` written before this field existed
 still loads. The CLI selects the source with `--source mic|system|both`.
-`runtime.json` stores the same field. The shell's source control still
-offers mic and system, so a saved `both` loads and is not selected there.
+`runtime.json` stores the same field. The shell's source control offers
+`mic`, `system`, and `both`. With `both`, the input control selects the
+microphone and system audio is the first loopback device.
 
 ## macOS (supported in this release)
 
