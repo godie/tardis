@@ -1402,7 +1402,15 @@ mod tests {
 
         let events = [
             AppEvent::StatusChanged(AppStatus::Listening),
-            build_transcript_event(1, "hello".into(), "mock-local".into(), true, 4_320),
+            build_transcript_event(
+                1,
+                "hello".into(),
+                "mock-local".into(),
+                true,
+                4_320,
+                tardis::app::config::AudioSource::Mic,
+            )
+            .expect("the microphone is a capture side"),
             build_output_event(
                 1,
                 &Output {
@@ -1444,6 +1452,8 @@ mod tests {
             provider: "local-whisper".into(),
             is_final: true,
             duration_ms: 1_000,
+            source: tardis::app::config::AudioSource::Mic,
+            speaker: tardis::app::events::TranscriptSpeaker::You,
         });
         append_history(&silent, &path);
         let body = std::fs::read_to_string(&path).expect("read back");

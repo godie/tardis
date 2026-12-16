@@ -16,6 +16,11 @@ gh issue label ready-for-agent
      -> exit non-zero: agent-wip -> agent-stuck, human comment on the ticket
 ```
 
+The review cap is three rounds because PR #57 reached it: rounds 2 and 3
+re-raised findings that were already fixed, so the loop stopped at the cap
+with a full disposition table. The number a run obeys is the one in
+`scripts/agent-backlog-pickup.sh`; this page repeats it.
+
 Guarantees, in order of importance:
 
 1. **Everything is a label.** `ready-for-agent` is the only way a run

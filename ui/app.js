@@ -20,6 +20,9 @@ const processorSelect = document.querySelector("#processor-select");
 const modeSelect = document.querySelector("#mode-select");
 const hostNamesInput = document.querySelector("#host-names");
 const inputDeviceSelect = document.querySelector("#input-device");
+const inputDeviceLabel = document.querySelector("#input-device-label");
+const audioSourceSelect = document.querySelector("#audio-source");
+const audioSourceHint = document.querySelector("#audio-source-hint");
 const chunkDurationMsInput = document.querySelector("#chunk-duration-ms");
 const volumeThresholdInput = document.querySelector("#volume-threshold");
 const hangoverMsInput = document.querySelector("#hangover-ms");
@@ -37,6 +40,7 @@ const SESSION_SETTINGS_INPUTS = [
   modeSelect,
   hostNamesInput,
   inputDeviceSelect,
+  audioSourceSelect,
   sourceLanguage,
   targetLanguage,
   chunkDurationMsInput,
@@ -54,11 +58,9 @@ const DEV = true; // Set to false before release to suppress console logs
 // webview's DOM for the rest of the session.
 const MAX_HISTORY_ROWS = 200;
 
-// The persisted capture source. The panel has no source control yet (the
-// CLI and `runtime.json` select it), but Start and Save must send the loaded
-// value back: omitting it lets serde's default silently turn a system
-// session into a microphone session.
-let currentAudioSource = "mic";
+// Wire values of `AudioSource`. A saved `both` has to be one of these or
+// the select falls back to `mic` and the next save writes `mic` over the file.
+const AUDIO_SOURCES = ["mic", "system", "both"];
 
 // Append one row to a history panel and retire the oldest rows past the cap,
 // keeping the newest row in view.
@@ -117,10 +119,10 @@ function setLiveError(message) {
 }
 
 // One row per transcribed utterance. The panel used to overwrite its text,
-// so only the newest sentence survived; the list keeps the whole session and
-// each row carries the two facts that make a row readable later: when it was
-// heard, and how much audio it came from.
-function appendTranscript(text, durationMs, provider) {
+// so only the newest sentence survived; the list keeps the whole session.
+// Each row shows when it was heard and how much audio it came from. A both
+// session also names the side (`You` or `Remote`).
+function appendTranscript(text, durationMs, provider, speaker) {
   if (!text) return;
   if (transcriptEmpty) transcriptEmpty.hidden = true;
 
@@ -141,6 +143,11 @@ function appendTranscript(text, durationMs, provider) {
   const meta = document.createElement("span");
   meta.className = "history-meta";
   const parts = [];
+  // Mic-only and system-only sessions are one side, so a speaker on every
+  // row is noise. Both captures two sides; the backend names them `You`
+  // and `Remote`, and a transcript never carries `both`.
+  const who = transcriptSpeakerLabel(speaker);
+  if (who) parts.push(who);
   if (Number.isFinite(Number(durationMs)) && Number(durationMs) > 0) {
     parts.push(`${(Number(durationMs) / 1000).toFixed(1)} s`);
   }
@@ -283,11 +290,16 @@ async function resyncSessionPhase() {
 const languageHint = document.querySelector("#language-hint");
 
 function updateLanguageHint() {
-  const source = document.querySelector("#source-language").value;
-  const target = document.querySelector("#target-language").value;
-  if (languageHint) {
-    languageHint.textContent = `During live transcription, the process stage renders output in ${target} from ${source}. The mock processor produces deterministic placeholder output.`;
+  const source = sourceLanguage.value;
+  const target = targetLanguage.value;
+  if (!languageHint) return;
+  // Notes stops after the transcript, so the hint must not promise a
+  // rendered reply in another language.
+  if (modeSelect && modeSelect.value === "notes") {
+    languageHint.textContent = `Notes transcribes speech in ${source} and stops there. Nothing is translated or spoken.`;
+    return;
   }
+  languageHint.textContent = `During live transcription, the process stage renders output in ${target} from ${source}. The mock processor produces deterministic placeholder output.`;
 }
 
 targetLanguage.addEventListener("change", updateLanguageHint);
@@ -295,17 +307,112 @@ if (sourceLanguage) {
   sourceLanguage.addEventListener("change", updateLanguageHint);
 }
 
-// The host names input only matters in respond mode; in translate mode
-// it is disabled so Start cannot silently pair host names with a mode
-// that ignores them.
-function syncHostNamesField() {
-  if (hostNamesInput) {
-    hostNamesInput.disabled = modeSelect.value !== "respond";
+// The value Start and Save send. Anything outside the three wire values
+// would be a bug in the option list; `mic` is what serde would default.
+function selectedAudioSource() {
+  const value = audioSourceSelect ? audioSourceSelect.value : "mic";
+  return AUDIO_SOURCES.includes(value) ? value : "mic";
+}
+
+// `You` and `Remote` are the only speaker labels a transcript event
+// carries. `both` is a session source, never an utterance source.
+function transcriptSpeakerLabel(speaker) {
+  if (selectedAudioSource() !== "both") return "";
+  if (speaker !== "You" && speaker !== "Remote") return "";
+  return speaker;
+}
+
+// `mic` and `both` both use `input_device` as the microphone. `system`
+// uses it as a loopback id, and a microphone id is rejected there.
+function sourceUsesMicrophone(source) {
+  return source === "mic" || source === "both";
+}
+
+// The source last applied to the device list. A user change that crosses
+// between a microphone source and `system` must not keep the old id:
+// `resolve_system` rejects a microphone, and `both` rejects a loopback
+// that is the same device as the first system input. The shell only has
+// `list_input_devices`, so it cannot tell those ids apart and drops the
+// selection instead of guessing.
+let appliedAudioSource = "mic";
+
+function rememberAudioSource() {
+  appliedAudioSource = selectedAudioSource();
+}
+
+function onAudioSourceChanged() {
+  const next = selectedAudioSource();
+  if (
+    inputDeviceSelect &&
+    sourceUsesMicrophone(appliedAudioSource) !== sourceUsesMicrophone(next)
+  ) {
+    inputDeviceSelect.value = "";
+  }
+  appliedAudioSource = next;
+  syncAudioSourceField();
+}
+
+// `input_device` is the microphone for `mic` and `both`, and the loopback
+// for `system`. With `both` the loopback is the first system-audio device;
+// the backend does not take a second id for it.
+function syncAudioSourceField() {
+  const source = selectedAudioSource();
+  let inputLabel = "Input";
+  let hint = "";
+  if (source === "system") {
+    inputLabel = "System device";
+    hint = "Picks which system-audio device to capture.";
+  } else if (source === "both") {
+    inputLabel = "Microphone";
+    hint = "Picks the microphone. System audio is the first loopback device.";
+  }
+  if (inputDeviceLabel) inputDeviceLabel.textContent = inputLabel;
+  if (audioSourceHint) {
+    audioSourceHint.hidden = hint.length === 0;
+    audioSourceHint.textContent = hint;
+  }
+  if (inputDeviceSelect) {
+    if (hint) {
+      inputDeviceSelect.setAttribute("aria-describedby", "audio-source-hint");
+    } else {
+      inputDeviceSelect.removeAttribute("aria-describedby");
+    }
   }
 }
+
+if (audioSourceSelect) {
+  audioSourceSelect.addEventListener("change", onAudioSourceChanged);
+  syncAudioSourceField();
+  rememberAudioSource();
+}
+
+// Notes drops the controls the runner does not read. Translate and respond
+// build a processor and a synthesizer; notes stops after the transcript
+// (`process_mode_for` returns None), so target language, host names, the
+// processor, and the rendered-output sheet leave the desk. Disabled is the
+// session lock, and reusing it here would make notes look like a session
+// that is already running. Host names stay on screen in translate, but
+// disabled: that mode ignores them, and the field is how respond gets them
+// back.
+//
+// The shell has no synthesizer or output-device control. Those fields live
+// on the config with serde defaults, and notes never builds either stage.
+function syncModeChrome(options = {}) {
+  const mode = modeSelect ? modeSelect.value : "translate";
+  document.body.dataset.mode = mode;
+  if (hostNamesInput) {
+    // A live session locks every field. Outside one, host names belong to
+    // respond only, including after Stop re-enables the rest of the panel.
+    hostNamesInput.disabled = sessionPhase !== "idle" || mode !== "respond";
+  }
+  // The static hint stays until a mode change or a loaded config. The
+  // first paint has nothing new to say in translate.
+  if (options.hint !== false) updateLanguageHint();
+}
+
 if (modeSelect) {
-  modeSelect.addEventListener("change", syncHostNamesField);
-  syncHostNamesField();
+  modeSelect.addEventListener("change", () => syncModeChrome());
+  syncModeChrome({ hint: false });
 }
 
 // Read a numeric field the way the backend will see it. A cleared box, a
@@ -413,7 +520,7 @@ async function startLiveTranscription() {
     // `""` is the "System default" option; the backend reads `null` as
     // "let the OS choose".
     input_device: inputDeviceSelect.value || null,
-    audio_source: currentAudioSource,
+    audio_source: selectedAudioSource(),
   };
 
   try {
@@ -443,6 +550,9 @@ async function startLiveTranscription() {
 // split on commas; blanks drop out, the rest go through as typed (the
 // backend normalizes and validates them).
 function buildAppMode() {
+  if (modeSelect.value === "notes") {
+    return { kind: "notes" };
+  }
   if (modeSelect.value !== "respond") {
     return { kind: "translate" };
   }
@@ -472,6 +582,10 @@ function enableSessionSettings() {
   for (const el of SESSION_SETTINGS_INPUTS) {
     if (el) el.disabled = false;
   }
+  // Re-apply the mode rules the loop just cleared. Host names must stay
+  // off in translate and notes, or Stop would leave a respond-only field
+  // editable.
+  syncModeChrome();
 }
 
 // One Stop at a time. The phase does not move until the backend accepts
@@ -553,7 +667,12 @@ function setupEventListener() {
       }
       case "transcript": {
         if (payload.text) {
-          appendTranscript(payload.text, payload.duration_ms, payload.provider);
+          appendTranscript(
+            payload.text,
+            payload.duration_ms,
+            payload.provider,
+            payload.speaker,
+          );
           setLiveError("");
         }
         break;
@@ -665,6 +784,8 @@ async function loadFromBackendSettings() {
           ? defaults.mode.policy.host_names.join(", ")
           : "";
         hostNamesInput.value = names;
+      } else if (defaults.mode.kind === "notes") {
+        modeSelect.value = "notes";
       } else {
         modeSelect.value = "translate";
       }
@@ -693,10 +814,22 @@ async function loadFromBackendSettings() {
     if (typeof defaults.input_device === "string") {
       savedDevice = defaults.input_device;
     }
-    if (defaults.audio_source === "system" || defaults.audio_source === "mic") {
-      currentAudioSource = defaults.audio_source;
+    // `both` is in the list on purpose. Leaving it out selects `mic` and
+    // the next save overwrites the file.
+    if (audioSourceSelect && AUDIO_SOURCES.includes(defaults.audio_source)) {
+      audioSourceSelect.value = defaults.audio_source;
     }
+    // Before the next await, so a persisted notes config does not paint
+    // the translate controls while the provider lists are loading.
+    syncModeChrome();
   }
+
+  // Setting the select from the file does not fire `change`, so the
+  // input label and the hint would otherwise stay on the microphone.
+  // Remember the loaded source too, or the next user change would be
+  // compared with the HTML default and drop a valid device id.
+  syncAudioSourceField();
+  rememberAudioSource();
 
   try {
     const providers = await invoke("get_supported_transcription_providers");
@@ -833,7 +966,7 @@ async function saveCurrentSettings() {
     min_speech_ms: endpointing.min_speech_ms,
     max_utterance_ms: endpointing.max_utterance_ms,
     input_device: inputDeviceSelect.value || null,
-    audio_source: currentAudioSource,
+    audio_source: selectedAudioSource(),
   };
   try {
     await invoke("save_runtime_settings", { config });
@@ -862,7 +995,7 @@ targetLanguage.addEventListener("change", () => {
     return;
   }
 
-  if (translationEmpty) {
+  if (translationEmpty && modeSelect.value !== "notes") {
     translationEmpty.textContent = `[mock ${targetLanguage.value}] ${transcriptCopy}`;
   }
 });

@@ -79,6 +79,8 @@ impl Default for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::config::AudioSource;
+    use crate::app::events::TranscriptSpeaker;
     use crate::processor::processor::OutputKind;
 
     fn sample_config() -> AppRuntimeConfig {
@@ -148,6 +150,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         };
         state.apply_transcript(event.clone());
         assert_eq!(state.last_transcript.as_deref(), Some("hello"));
@@ -162,6 +166,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         };
         let returned = state.apply_transcript(event.clone());
         assert_eq!(returned, AppEvent::Transcript(event));
@@ -226,6 +232,8 @@ mod tests {
             provider: "mock-local".to_string(),
             is_final: true,
             duration_ms: 1_200,
+            source: AudioSource::Mic,
+            speaker: TranscriptSpeaker::You,
         });
         assert!(matches!(tr, AppEvent::Transcript(_)));
         assert_eq!(state.last_transcript.as_deref(), Some("transcribed"));
