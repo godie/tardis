@@ -648,15 +648,19 @@ mod tests {
         let result = client.post_multipart(&url, &path, Duration::from_secs(2), 64_000);
         std::fs::remove_file(&path).expect("remove upload fixture");
 
-        // Reqwest can report a closed upload channel instead of the TCP refusal.
+        // The multipart body is buffered before `execute`, so a refused
+        // connect stays a connect error and keeps the Docker hint. Without
+        // the buffer, reqwest reports a dropped upload channel instead, and
+        // the hint is lost.
         let err = result.expect_err("a refused upload must produce an error");
         let message = err.to_string();
         assert!(message.starts_with("sending POST request"), "{err:#}");
         assert!(message.contains(&url), "{err:#}");
         let cause = err.downcast_ref::<reqwest::Error>().expect("reqwest cause");
-        assert_eq!(
+        assert!(cause.is_connect(), "expected a connection error: {err:#}");
+        assert!(
             message.contains("Docker container running"),
-            cause.is_connect()
+            "connect failures should keep the Docker hint, got: {err:#}"
         );
     }
 
