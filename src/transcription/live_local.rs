@@ -1319,7 +1319,9 @@ where
 /// Runs **after** playback returned (`end_speaking`) and after the caller
 /// cleared the buffer, so the only thing still blocking is the reverb tail.
 /// Anything captured during this window is thrown away too: it can be room
-/// reverb or the device's own output latency. Draining the playback backlog
+/// reverb or the device's own output latency. Both capture buffers are
+/// cleared after each wait and again when the tail ends, so audio that
+/// arrived during the sleep is not the next utterance. Draining the playback backlog
 /// is deliberately not this function's job — that is `MicInput::clear`,
 /// because a single chunk can outlast the whole tail and the leftovers
 /// would then be transcribed as our own voice. The pure decision lives in
@@ -1333,18 +1335,28 @@ fn discard_blocked_capture(
     also: Option<&MicInput>,
 ) {
     while !gate.drain_allowed() {
-        if let Some(other) = also {
-            let _ = other.clear();
-        }
         if mic.next_chunk(chunk_size).is_some() {
             gate.advance(captured_ms);
         } else {
             // Nothing buffered: wait one tick and let the tail elapse.
             // `captured_ms` is 0 for a degenerate config, so fall back to
-            // the tick length to guarantee progress.
+            // the tick length to guarantee progress. A 250 ms tail and a
+            // 1 s tick finish in this one wait.
             thread::sleep(tick);
             gate.advance(captured_ms.max(tick.as_millis() as u64));
         }
+        // The wait is when our own voice lands in the capture buffers.
+        // Clearing only before the sleep leaves that audio queued, and
+        // the next tick would transcribe it.
+        drop_capture_buffers(mic, also);
+    }
+    drop_capture_buffers(mic, also);
+}
+
+fn drop_capture_buffers(mic: &MicInput, also: Option<&MicInput>) {
+    let _ = mic.clear();
+    if let Some(other) = also {
+        let _ = other.clear();
     }
 }
 
