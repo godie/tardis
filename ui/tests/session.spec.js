@@ -215,6 +215,25 @@ test("a persisted system source survives save and start", async ({ page }) => {
   expect(start.args.config.audio_source).toBe("system");
 });
 
+test("a persisted both source survives save and start", async ({ page }) => {
+  await installFakeBridge(page, { ...DEFAULT_CONFIG, audio_source: "both" });
+  await page.goto("/");
+  await page.waitForFunction(() =>
+    window.__tauriTest.calls.some((call) => call.command === "load_runtime_settings"),
+  );
+
+  await page.locator("#target-language").selectOption("it");
+  await page.waitForFunction(() =>
+    window.__tauriTest.calls.some((call) => call.command === "save_runtime_settings"),
+  );
+  const save = await findCall(page, "save_runtime_settings");
+  expect(save.args.config.audio_source).toBe("both");
+
+  await page.locator("#start-button").click();
+  const start = await findCall(page, "start_live_transcription");
+  expect(start.args.config.audio_source).toBe("both");
+});
+
 test("a failed device enumeration does not erase the saved id", async ({ page }) => {
   await installFakeBridge(page, { ...DEFAULT_CONFIG, input_device: "coreaudio:usb" });
   await page.addInitScript(() => {

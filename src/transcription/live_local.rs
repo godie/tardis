@@ -489,15 +489,10 @@ where
     // WAV sessions live under the caller's chunk directory. The notes
     // markdown stays in the sibling `notes` directory, computed from
     // that same parent, so `session-<millis>/` never lands on the
-    // notes file.
+    // notes file. Both are created only after the capture devices open:
+    // a rejected Start must not leave an empty session directory or an
+    // empty notes file behind.
     let chunk_dir = output_dir;
-    let notes_session = if process_mode.is_none() {
-        Some(notes_session_dir(chunk_dir)?)
-    } else {
-        None
-    };
-    let output_dir = notes_session.as_deref().unwrap_or(chunk_dir);
-    let mut notes = open_notes_session(&config, chunk_dir)?;
 
     // `None` in the config means "whatever the OS calls default"; a name that
     // no longer exists falls back to the default inside `MicInput`. A system
@@ -516,9 +511,10 @@ where
                  --device so the pipeline does not transcribe its own speech"
             ));
         }
+        let (notes_output, mut notes) = open_notes_after_devices(&config, chunk_dir)?;
         return run_dual_capture(DualCapture {
             config: &config,
-            output_dir,
+            output_dir: &notes_output,
             seconds,
             should_stop: should_stop.as_ref(),
             on_event: &on_event,
@@ -563,6 +559,8 @@ where
              --device so the pipeline does not transcribe its own speech"
         ));
     }
+    let (notes_output, mut notes) = open_notes_after_devices(&config, chunk_dir)?;
+    let output_dir = notes_output.as_path();
     println!("config:  {}", mic.input().supported_label());
     let sample_rate = mic.sample_rate();
     let channels = mic.channels();
@@ -1365,6 +1363,24 @@ where
         )));
     }
     true
+}
+
+/// Notes artifacts for a session whose capture devices are already open.
+///
+/// Translate and respond keep the caller's chunk directory and write no
+/// markdown. Notes creates `session-<millis>/` under that directory and
+/// the sibling markdown file. Call this only after device setup and the
+/// loopback echo check, so a rejected Start leaves neither behind.
+fn open_notes_after_devices(
+    config: &AppRuntimeConfig,
+    chunk_dir: &Path,
+) -> Result<(PathBuf, Option<NotesWriter>)> {
+    if process_mode_for(config).is_some() {
+        return Ok((chunk_dir.to_path_buf(), None));
+    }
+    let session = notes_session_dir(chunk_dir)?;
+    let notes = open_notes_session(config, chunk_dir)?;
+    Ok((session, notes))
 }
 
 fn open_notes_session(config: &AppRuntimeConfig, output_dir: &Path) -> Result<Option<NotesWriter>> {

@@ -56,8 +56,8 @@ const MAX_HISTORY_ROWS = 200;
 
 // The persisted capture source. The panel has no source control yet (the
 // CLI and `runtime.json` select it), but Start and Save must send the loaded
-// value back: omitting it lets serde's default silently turn a system
-// session into a microphone session.
+// value back. Dropping `system` or `both` here would write `mic` over the
+// file on the next save.
 let currentAudioSource = "mic";
 
 // Append one row to a history panel and retire the oldest rows past the cap,
@@ -693,7 +693,11 @@ async function loadFromBackendSettings() {
     if (typeof defaults.input_device === "string") {
       savedDevice = defaults.input_device;
     }
-    if (defaults.audio_source === "system" || defaults.audio_source === "mic") {
+    if (
+      defaults.audio_source === "mic" ||
+      defaults.audio_source === "system" ||
+      defaults.audio_source === "both"
+    ) {
       currentAudioSource = defaults.audio_source;
     }
   }
