@@ -325,4 +325,29 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         cleanup(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_create_new_is_owner_only() {
+        let root = fresh_temp_dir("create_new_mode");
+        let path = root.join("notes.md");
+
+        drop(open_private_create_new(&path).expect("created"));
+
+        assert_eq!(mode(&path), 0o600);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn open_private_create_new_leaves_an_existing_file_unchanged() {
+        let root = fresh_temp_dir("create_new_exists");
+        let path = root.join("notes.md");
+        fs::write(&path, b"keep\n").expect("seed");
+
+        let err = open_private_create_new(&path).expect_err("the file already exists");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).expect("unchanged"), b"keep\n");
+        cleanup(&root);
+    }
 }

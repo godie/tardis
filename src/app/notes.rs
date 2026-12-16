@@ -579,6 +579,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn create_session_is_owner_only_and_does_not_rewrite_a_taken_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = Tmp::new("create-session-mode");
+        let dir = tmp.path().join("notes");
+        let started = SystemTime::UNIX_EPOCH;
+        let writer = NotesWriter::create_session(&dir, started).expect("session");
+        let first = writer.path().to_path_buf();
+        drop(writer);
+        fs::write(&first, b"keep\n").expect("seed the taken name");
+
+        let second = NotesWriter::create_session(&dir, started).expect("next name");
+
+        let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&first), 0o600);
+        assert_eq!(mode(second.path()), 0o600);
+        assert_eq!(fs::read(&first).expect("taken name intact"), b"keep\n");
+        assert_ne!(second.path(), &first);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_leaves_an_existing_directory_mode_alone() {
         use std::os::unix::fs::PermissionsExt as _;
 

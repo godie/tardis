@@ -59,7 +59,7 @@ const DEV = true; // Set to false before release to suppress console logs
 const MAX_HISTORY_ROWS = 200;
 
 // Wire values of `AudioSource`. A saved `both` has to be one of these or
-// the select falls back to `mic` and the next save overwrites the file.
+// the select falls back to `mic` and the next save writes `mic` over the file.
 const AUDIO_SOURCES = ["mic", "system", "both"];
 
 // Append one row to a history panel and retire the oldest rows past the cap,
@@ -783,6 +783,8 @@ async function loadFromBackendSettings() {
     if (typeof defaults.input_device === "string") {
       savedDevice = defaults.input_device;
     }
+    // `both` is in the list on purpose. Leaving it out selects `mic` and
+    // the next save overwrites the file.
     if (audioSourceSelect && AUDIO_SOURCES.includes(defaults.audio_source)) {
       audioSourceSelect.value = defaults.audio_source;
     }

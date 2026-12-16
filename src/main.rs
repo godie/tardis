@@ -380,17 +380,20 @@ fn run_mock_voice_flow() -> Result<()> {
     let mut events: Vec<AppEvent> = Vec::with_capacity(3);
 
     // 1. Transcript (capture + transcribe).
-    events.push(build_transcript_event(
-        1,
-        transcript_text.to_string(),
-        config.transcription_provider.clone(),
-        true,
-        // Synthetic text: this flow never captured audio.
-        0,
-        // No capture device. The host microphone is the attribution a
-        // text-only flow has always had.
-        AudioSource::Mic,
-    ));
+    events.push(
+        build_transcript_event(
+            1,
+            transcript_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            // No capture device. The host microphone is the attribution a
+            // text-only flow has always had.
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
 
     // 2. Process (translate mode; `build_processor` dispatch).
     let output = processor
@@ -489,15 +492,18 @@ fn run_session_export_demo() -> Result<()> {
     let output = processor
         .process(second_text, &mode)?
         .ok_or_else(|| anyhow!("mock processor returned no output for a non-empty transcript"))?;
-    events.push(build_transcript_event(
-        2,
-        second_text.to_string(),
-        config.transcription_provider.clone(),
-        true,
-        // Synthetic text: this flow never captured audio.
-        0,
-        AudioSource::Mic,
-    ));
+    events.push(
+        build_transcript_event(
+            2,
+            second_text.to_string(),
+            config.transcription_provider.clone(),
+            true,
+            // Synthetic text: this flow never captured audio.
+            0,
+            AudioSource::Mic,
+        )
+        .expect("the microphone is a capture side"),
+    );
     events.push(build_output_event(2, &output));
     events.extend(service.stop_listening());
 
@@ -786,10 +792,13 @@ fn run_live_local_transcribe() -> Result<()> {
             "--remote-file is the no-device path for --mode notes"
         ));
     }
-    if wav_file.is_some() && remote_file.is_none() && (source_was_set || input_device.is_some()) {
-        return Err(anyhow!(
-            "--file reads one WAV and does not open a capture device; drop --source and --input-device"
-        ));
+    if let Err(message) = reject_capture_flags_on_a_file_run(
+        wav_file.is_some(),
+        remote_file.is_some(),
+        source_was_set,
+        input_device.is_some(),
+    ) {
+        return Err(anyhow!(message));
     }
     let mode = match requested_mode {
         RequestedMode::Respond => AppMode::Respond {
@@ -1034,10 +1043,30 @@ fn run_local_transcribe_file() -> Result<()> {
 
 // ===== Unit tests ========================================================
 
+/// `--file` never opens a capture device, including the two-WAV both path.
+/// A single file also rejects `--source`, because that path has one side.
+fn reject_capture_flags_on_a_file_run(
+    has_wav: bool,
+    has_remote: bool,
+    source_was_set: bool,
+    has_input_device: bool,
+) -> Result<(), &'static str> {
+    if has_wav && !has_remote && (source_was_set || has_input_device) {
+        return Err(
+            "--file reads one WAV and does not open a capture device; drop --source and --input-device",
+        );
+    }
+    if has_wav && has_input_device {
+        return Err("--file does not open a capture device; drop --input-device");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::RequestedMode;
     use super::parse_requested_mode;
+    use super::reject_capture_flags_on_a_file_run;
 
     #[test]
     fn parse_requested_mode_accepts_notes() {
@@ -1049,6 +1078,21 @@ mod tests {
             parse_requested_mode("NOTES").unwrap(),
             RequestedMode::Notes
         ));
+    }
+
+    #[test]
+    fn two_file_notes_rejects_an_input_device() {
+        let err = reject_capture_flags_on_a_file_run(true, true, true, true).unwrap_err();
+        assert!(err.contains("--input-device"), "got: {err}");
+        assert!(reject_capture_flags_on_a_file_run(true, true, true, false).is_ok());
+    }
+
+    #[test]
+    fn one_file_notes_rejects_source_and_input_device() {
+        let err = reject_capture_flags_on_a_file_run(true, false, false, true).unwrap_err();
+        assert!(err.contains("--input-device"), "got: {err}");
+        let err = reject_capture_flags_on_a_file_run(true, false, true, false).unwrap_err();
+        assert!(err.contains("--source"), "got: {err}");
     }
 
     #[test]

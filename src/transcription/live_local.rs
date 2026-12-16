@@ -489,15 +489,10 @@ where
     // WAV sessions live under the caller's chunk directory. The notes
     // markdown stays in the sibling `notes` directory, computed from
     // that same parent, so `session-<millis>/` never lands on the
-    // notes file.
+    // notes file. Both are created only after the capture devices open:
+    // a rejected Start must not leave an empty session directory or an
+    // empty notes file behind.
     let chunk_dir = output_dir;
-    let notes_session = if process_mode.is_none() {
-        Some(notes_session_dir(chunk_dir)?)
-    } else {
-        None
-    };
-    let output_dir = notes_session.as_deref().unwrap_or(chunk_dir);
-    let mut notes = open_notes_session(&config, chunk_dir)?;
 
     // `None` in the config means "whatever the OS calls default"; a name that
     // no longer exists falls back to the default inside `MicInput`. A system
@@ -508,6 +503,11 @@ where
     if config.audio_source == AudioSource::Both {
         let mic = MicInput::start_with_device("live-local", config.input_device.as_deref())?;
         let system = SystemInput::start("live-local", None)?.into_mic();
+        if let Some(message) =
+            both_sides_share_one_device(mic.input().device_label(), system.input().device_label())
+        {
+            return Err(anyhow::anyhow!(message));
+        }
         if let Some(output) = player_label.as_deref()
             && labels_name_the_same_device(system.input().device_label(), output)
         {
@@ -518,7 +518,7 @@ where
         }
         return run_dual_capture(DualCapture {
             config: &config,
-            output_dir,
+            output_dir: chunk_dir,
             seconds,
             should_stop: should_stop.as_ref(),
             on_event: &on_event,
@@ -528,7 +528,6 @@ where
             process_mode: process_mode.as_ref(),
             synthesizer: synthesizer.as_deref(),
             player: player.as_mut(),
-            notes: &mut notes,
             mic,
             system,
         });
@@ -575,6 +574,8 @@ where
         "chunk:   {} ms ({chunk_size} samples, {sample_rate} Hz, {channels} ch)",
         config.chunk_duration_ms
     );
+    // The chunk size above is the last fallible device step before the
+    // stream starts. Notes files wait until `play` succeeds.
     // Endpointing is frame-counted, so report what the configured values
     // actually resolve to: a 400 ms hangover on 1 s windows closes after a
     // full window of silence, and the log should say so.
@@ -587,13 +588,15 @@ where
         config.max_utterance_ms,
         endpoint::frames_for_ms(config.max_utterance_ms, config.chunk_duration_ms),
     );
-    println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
         None => println!("duration: until stopped\n"),
     }
 
     mic.play()?;
+    let (notes_output, mut notes) = open_notes_after_devices(&config, chunk_dir)?;
+    let output_dir = notes_output.as_path();
+    println!("output:  {}/", output_dir.display());
 
     // Emit the first event: capture has started.
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
@@ -1035,14 +1038,23 @@ where
         ) {
             return false;
         }
-        (self.on_event)(build_transcript_event(
+        let event = match build_transcript_event(
             utterance_index,
             text.clone(),
             self.provider_name.to_string(),
             true,
             duration_ms,
             note.source,
-        ));
+        ) {
+            Ok(event) => event,
+            Err(message) => {
+                (self.on_event)(build_error_event(format!(
+                    "[utterance {utterance_index}] {message}"
+                )));
+                return false;
+            }
+        };
+        (self.on_event)(event);
 
         if self.transcript_only {
             return false;
@@ -1273,14 +1285,16 @@ where
                 if !record_notes_line(Some(&mut notes), elapsed, *source, &text, index, &on_event) {
                     continue;
                 }
-                on_event(build_transcript_event(
+                let event = build_transcript_event(
                     index,
                     text,
                     config.transcription_provider.clone(),
                     true,
                     duration_ms,
                     *source,
-                ));
+                )
+                .map_err(anyhow::Error::msg)?;
+                on_event(event);
             }
             Ok(None) => {}
             Err(err) if should_stop.is_some_and(LiveStop::requested) => {
@@ -1305,11 +1319,13 @@ where
 /// Runs **after** playback returned (`end_speaking`) and after the caller
 /// cleared the buffer, so the only thing still blocking is the reverb tail.
 /// Anything captured during this window is thrown away too: it can be room
-/// reverb or the device's own output latency. Draining the playback backlog
-/// is deliberately not this function's job — that is `MicInput::clear`,
-/// because a single chunk can outlast the whole tail and the leftovers
-/// would then be transcribed as our own voice. The pure decision lives in
-/// [`crate::audio::gate::HalfDuplexGate::drain_allowed`].
+/// reverb or the device's own output latency. The wait is the remaining
+/// tail, not a whole capture tick: a 250 ms tail must not throw away the
+/// rest of a 1 s chunk. Both buffers are cleared only for that wait.
+/// Draining the playback backlog is deliberately not this function's job —
+/// that is `MicInput::clear`, because a single chunk can outlast the whole
+/// tail and the leftovers would then be transcribed as our own voice. The
+/// pure decision lives in [`crate::audio::gate::HalfDuplexGate::drain_allowed`].
 fn discard_blocked_capture(
     mic: &MicInput,
     chunk_size: usize,
@@ -1318,19 +1334,64 @@ fn discard_blocked_capture(
     gate: &mut HalfDuplexGate,
     also: Option<&MicInput>,
 ) {
+    discard_blocked_capture_with(
+        gate,
+        tick,
+        captured_ms,
+        || mic.next_chunk(chunk_size).is_some(),
+        thread::sleep,
+        || drop_capture_buffers(mic, also),
+    );
+}
+
+/// How long to wait when the capture buffer is empty.
+///
+/// Never longer than the tail still left, and never longer than one tick.
+/// A zero tail still waits one millisecond so the loop cannot spin.
+fn tail_wait(tail_remaining_ms: u64, tick: Duration) -> Duration {
+    let tick = if tick.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        tick
+    };
+    if tail_remaining_ms == 0 {
+        return Duration::from_millis(1);
+    }
+    Duration::from_millis(tail_remaining_ms).min(tick)
+}
+
+/// The loop [`discard_blocked_capture`] runs. Injected so a test can see
+/// the wait and the clears without a capture device.
+fn discard_blocked_capture_with(
+    gate: &mut HalfDuplexGate,
+    tick: Duration,
+    captured_ms: u64,
+    mut next_chunk: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+    mut clear: impl FnMut(),
+) {
     while !gate.drain_allowed() {
-        if let Some(other) = also {
-            let _ = other.clear();
-        }
-        if mic.next_chunk(chunk_size).is_some() {
-            gate.advance(captured_ms);
+        if next_chunk() {
+            let step = if captured_ms == 0 {
+                tail_wait(gate.tail_remaining_ms(), tick).as_millis() as u64
+            } else {
+                captured_ms
+            };
+            gate.advance(step);
+            clear();
         } else {
-            // Nothing buffered: wait one tick and let the tail elapse.
-            // `captured_ms` is 0 for a degenerate config, so fall back to
-            // the tick length to guarantee progress.
-            thread::sleep(tick);
-            gate.advance(captured_ms.max(tick.as_millis() as u64));
+            let wait = tail_wait(gate.tail_remaining_ms(), tick);
+            sleep(wait);
+            gate.advance(wait.as_millis() as u64);
+            clear();
         }
+    }
+}
+
+fn drop_capture_buffers(mic: &MicInput, also: Option<&MicInput>) {
+    let _ = mic.clear();
+    if let Some(other) = also {
+        let _ = other.clear();
     }
 }
 
@@ -1365,6 +1426,30 @@ where
         )));
     }
     true
+}
+
+/// Notes artifacts for a session whose capture devices are already open.
+///
+/// Translate and respond keep the caller's chunk directory and write no
+/// markdown. Notes creates `session-<millis>/` under that directory and
+/// the sibling markdown file. Call this only after `play` succeeds, so a
+/// rejected Start leaves neither behind. If the markdown file cannot be
+/// created, the empty session directory is removed.
+fn open_notes_after_devices(
+    config: &AppRuntimeConfig,
+    chunk_dir: &Path,
+) -> Result<(PathBuf, Option<NotesWriter>)> {
+    if process_mode_for(config).is_some() {
+        return Ok((chunk_dir.to_path_buf(), None));
+    }
+    let session = notes_session_dir(chunk_dir)?;
+    match open_notes_session(config, chunk_dir) {
+        Ok(notes) => Ok((session, notes)),
+        Err(err) => {
+            let _ = fs::remove_dir(&session);
+            Err(err)
+        }
+    }
 }
 
 fn open_notes_session(config: &AppRuntimeConfig, output_dir: &Path) -> Result<Option<NotesWriter>> {
@@ -1473,7 +1558,6 @@ struct DualCapture<'a, F> {
     process_mode: Option<&'a ProcessMode>,
     synthesizer: Option<&'a dyn Synthesizer>,
     player: &'a mut dyn Player,
-    notes: &'a mut Option<NotesWriter>,
     mic: MicInput,
     system: MicInput,
 }
@@ -1501,7 +1585,6 @@ where
         process_mode,
         synthesizer,
         player,
-        notes,
         mic,
         system,
     } = session;
@@ -1517,13 +1600,15 @@ where
         "chunk:   {} ms (mic {mic_chunk} samples @ {mic_rate} Hz, system {system_chunk} samples @ {system_rate} Hz)",
         config.chunk_duration_ms
     );
-    println!("output:  {}/", output_dir.display());
     match seconds {
         Some(s) => println!("duration: {s} s\n"),
         None => println!("duration: until stopped\n"),
     }
     mic.play()?;
     system.play()?;
+    let (notes_output, mut notes) = open_notes_after_devices(config, output_dir)?;
+    let output_dir = notes_output.as_path();
+    println!("output:  {}/", output_dir.display());
     on_event(AppEvent::StatusChanged(AppStatus::Listening));
 
     let started = Instant::now();
@@ -1695,6 +1780,11 @@ where
             }
         };
 
+        let limit = SessionLimit {
+            started,
+            total_duration,
+            should_stop,
+        };
         let drive = |side: &mut SideCapture,
                      input: &MicInput,
                      chunk_size: usize,
@@ -1702,16 +1792,14 @@ where
                      channels: u16,
                      tx: &mpsc::Sender<TranscriptJob>|
          -> Result<()> {
-            while let Some(samples) = input.next_chunk(chunk_size) {
-                enqueue(side, &samples, sample_rate, channels, tx)?;
-            }
-            Ok(())
-        };
-
-        let limit = SessionLimit {
-            started,
-            total_duration,
-            should_stop,
+            // Checked before every pull. A source that always has another
+            // chunk would otherwise never return to the outer loop, so the
+            // timer and Stop would be ignored.
+            drain_side_until_session_ends(
+                || input.next_chunk(chunk_size),
+                &limit,
+                |samples| enqueue(side, samples, sample_rate, channels, tx),
+            )
         };
         let loop_result = (|| -> Result<()> {
             loop {
@@ -1830,6 +1918,40 @@ enum ChunkDrain {
     /// Stop pulling. Stop was pressed before a model request, and the
     /// outer check then ends the session.
     Stop,
+}
+
+/// Why `--source both` cannot open one device for both sides.
+///
+/// `None` means the labels name two devices. The message is the error a
+/// session returns when the microphone id is actually the loopback.
+fn both_sides_share_one_device(mic_label: &str, system_label: &str) -> Option<String> {
+    if labels_name_the_same_device(mic_label, system_label) {
+        Some(format!(
+            "microphone and system audio both use \"{}\"; --source both needs a microphone and a separate loopback, so point --input-device at the microphone",
+            mic_label.trim()
+        ))
+    } else {
+        None
+    }
+}
+
+/// Pull one capture side until it runs dry or the session ends.
+///
+/// The limit is read before every pull, same as
+/// [`drain_chunks_until_session_ends`]. A side whose buffer never returns
+/// `None` must still notice Stop and the capture timer.
+fn drain_side_until_session_ends(
+    mut next_chunk: impl FnMut() -> Option<Vec<f32>>,
+    limit: &SessionLimit<'_>,
+    mut on_chunk: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    while !limit.reached() {
+        let Some(samples) = next_chunk() else {
+            break;
+        };
+        on_chunk(&samples)?;
+    }
+    Ok(())
 }
 
 /// Pull chunks until the session limit or until `next_chunk` runs dry.
@@ -2931,7 +3053,8 @@ mod tests {
                 .transcribe("side.wav", transcribe_stop(Some(&live_stop), true))
                 .expect("a notes flush transcribes")
                 .expect("the kept side has a transcript");
-            let event = build_transcript_event(1, text, "mock-local".into(), true, 1_000, source);
+            let event = build_transcript_event(1, text, "mock-local".into(), true, 1_000, source)
+                .expect("mic and system are sides");
             let AppEvent::Transcript(transcript) = event else {
                 panic!("expected a transcript");
             };
@@ -3178,5 +3301,84 @@ mod tests {
             pulls.load(Ordering::Relaxed) >= 2,
             "the never-draining source should have been pulled more than once"
         );
+    }
+
+    #[test]
+    fn side_drain_stops_before_the_next_pull() {
+        let stop = AtomicBool::new(false);
+        let live_stop = LiveStop {
+            signal: &stop,
+            worker_exe: Path::new("unused"),
+        };
+        let limit = SessionLimit {
+            started: Instant::now(),
+            total_duration: None,
+            should_stop: Some(&live_stop),
+        };
+        let mut pulls = 0_usize;
+        drain_side_until_session_ends(
+            || {
+                pulls += 1;
+                Some(vec![0.0; 4])
+            },
+            &limit,
+            |_| {
+                stop.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("drain");
+        assert_eq!(pulls, 1, "Stop must be noticed before the next pull");
+    }
+
+    #[test]
+    fn both_sides_must_name_two_devices() {
+        assert!(both_sides_share_one_device("BlackHole 2ch", "blackhole 2ch").is_some());
+        assert!(both_sides_share_one_device("MacBook Microphone", "BlackHole 2ch").is_none());
+    }
+
+    #[test]
+    fn discard_blocked_capture_waits_only_for_the_remaining_tail() {
+        let mut gate = HalfDuplexGate::with_default_tail();
+        gate.begin_speaking();
+        gate.end_speaking();
+        let mut waits = Vec::new();
+        let mut clears = 0_usize;
+        discard_blocked_capture_with(
+            &mut gate,
+            Duration::from_millis(1_000),
+            1_000,
+            || false,
+            |wait| waits.push(wait),
+            || clears += 1,
+        );
+        assert_eq!(waits, vec![Duration::from_millis(250)]);
+        assert_eq!(clears, 1, "the clear covers the tail wait, not a later one");
+        assert!(gate.drain_allowed());
+    }
+
+    #[test]
+    fn discard_blocked_capture_steps_a_long_tail_by_the_tick() {
+        let mut gate = HalfDuplexGate::new(250);
+        gate.begin_speaking();
+        gate.end_speaking();
+        let mut waits = Vec::new();
+        discard_blocked_capture_with(
+            &mut gate,
+            Duration::from_millis(100),
+            1_000,
+            || false,
+            |wait| waits.push(wait),
+            || {},
+        );
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+            ]
+        );
+        assert!(gate.drain_allowed());
     }
 }
