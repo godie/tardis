@@ -97,4 +97,8 @@ run
 (export MODEL_FAIL=1; run)
 ! grep -q 'reviews --method POST --input' "$root/gh.log"
 [ "$(find "$root/output/agent-runs" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ]
+# Without any API key the tick touches nothing: no gh call, no label change.
+: > "$root/gh.log"
+(unset TARDIS_REVIEW_API_KEY OPENCODE_API_KEY; sh "$root/scripts/agent-pr-review.sh" | grep -q 'not configured')
+[ ! -s "$root/gh.log" ]
 echo 'review tick: filtering, locking, retry and comment-only publication passed'

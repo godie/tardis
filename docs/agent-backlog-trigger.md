@@ -77,13 +77,14 @@ scripts/install-agent-trigger.sh remove
 
 ## Optional PR review tick
 
-The remote dispatcher also invokes `scripts/agent-pr-review.sh`. Set
-`TARDIS_REVIEW_MODEL` and `TARDIS_REVIEW_API_KEY` in the trusted box
-configuration to enable it. The box needs `gh`, `jq`, `curl` and Linux
-`flock`. Enable it only if the repository's code may be sent to OpenAI.
+The remote dispatcher also invokes `scripts/agent-pr-review.sh`. It uses the
+box's `OPENCODE_API_KEY` (or `TARDIS_REVIEW_API_KEY`); without a key it does
+nothing. `TARDIS_REVIEW_MODEL` (default `deepseek-v4.1-flash`) and
+`TARDIS_REVIEW_URL` are optional. The box needs `gh`, `jq`, `curl` and Linux
+`flock`. The PR diff is sent to OpenCode Go.
 
 The tick selects the oldest open, non-draft PR labeled
-`ready-for-agent-review` and sends its diff to the API without tools.
+`ready-for-agent-review` and sends its diff to the OpenCode Go API without tools.
 The script posts the result as a single comment review for the selected
 commit. It removes the label only after confirming publication and
 skips a repeat post for the same commit. Errors leave the label in place.
