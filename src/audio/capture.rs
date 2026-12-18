@@ -517,6 +517,16 @@ impl SystemInput {
     }
 }
 
+/// Whether the system-audio capture goes through ScreenCaptureKit.
+///
+/// Only the ScreenCaptureKit backend needs the Screen Recording grant; the
+/// CPAL loopback reads a device and needs no permission. The runner asks
+/// this before it opens the capture, so a BlackHole session keeps working
+/// without the grant.
+pub const fn system_capture_uses_screen_capture() -> bool {
+    false
+}
+
 /// The error every system-audio entry point returns on a platform without a
 /// loopback backend. One string so the preflight, the runner and
 /// [`SystemInput`] cannot drift.
