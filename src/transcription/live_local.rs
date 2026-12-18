@@ -353,6 +353,21 @@ fn release_utterance_wav(keep: bool, path: &Path, index: usize) {
 
 // ===== CPAL-driven runner ================================================
 
+/// Platform and permission checks for a system-audio session.
+///
+/// Runs before any fallible playback setup, so a Linux or Windows request
+/// fails with the capture error rather than "no output device", and a
+/// missing TCC grant fails instead of opening a silent stream.
+fn check_system_audio_preconditions(source: AudioSource) -> Result<()> {
+    if matches!(source, AudioSource::System | AudioSource::Both) && !system_audio_supported() {
+        return Err(anyhow::anyhow!(SYSTEM_AUDIO_UNSUPPORTED));
+    }
+    crate::audio::permissions::require_screen_recording(
+        matches!(source, AudioSource::System | AudioSource::Both),
+        crate::audio::permissions::screen_capture_granted(),
+    )
+}
+
 /// Run live chunk-by-chunk local transcription, routing each
 /// [`AppEvent`] through an external callback.
 ///
@@ -404,15 +419,7 @@ pub fn run_live_local_transcription_with_config_and_events<F>(
 where
     F: Fn(AppEvent) + Send + Sync + 'static,
 {
-    // Check the platform before any fallible playback setup. A Linux or
-    // Windows system-source request with Piper must fail with the capture
-    // error, not with "no output device", and it must not build stages it
-    // can never use.
-    if matches!(config.audio_source, AudioSource::System | AudioSource::Both)
-        && !system_audio_supported()
-    {
-        return Err(anyhow::anyhow!(SYSTEM_AUDIO_UNSUPPORTED));
-    }
+    check_system_audio_preconditions(config.audio_source)?;
 
     let provider_name = config.transcription_provider.clone();
 
