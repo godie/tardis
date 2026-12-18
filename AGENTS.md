@@ -13,7 +13,7 @@ Precedence: an explicit user request beats this file. When a rule here
 contradicts the code, the code wins: correct the rule in the same change that
 made it wrong.
 
-The stage contracts, the no-async rule, the secrets rules and the validation
+The stage contracts, the secrets rules and the validation
 matrix are invariants. File names, module inventories and command lists are
 current detail, not doctrine. When detail and code disagree, update the detail
 instead of bending the code to match it.
@@ -48,9 +48,6 @@ synthesizer, no playback.
 
 Invariants:
 
-- **No async runtime.** The stages are synchronous and object-safe, and
-  `reqwest::blocking` is what the providers use. Adding `tokio`, `async-trait`
-  or a background executor needs the user's explicit go-ahead, in its own PR.
 - **No new provider or desktop surface without a go-ahead.** Extend the
   existing stage traits and the existing Tauri shell; do not start a parallel
   path.
@@ -421,5 +418,4 @@ report what you skipped.
 - Don't commit `output/mic_test.wav`. `.gitignore` excludes `/output`.
 - Don't leave `Todo: …` paths, `unwrap()`-filled stubs, or
   `#[allow(dead_code)]` on functions that should be removed.
-- Don't add an async runtime, a new provider, or a new desktop-UI surface
-  unless the user asks. See the CPAL section for the version-specific traps.
+- Don't add a new provider or a new desktop-UI surface unless the user asks. See the CPAL section for the version-specific traps.
