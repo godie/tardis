@@ -363,7 +363,8 @@ fn check_system_audio_preconditions(source: AudioSource) -> Result<()> {
         return Err(anyhow::anyhow!(SYSTEM_AUDIO_UNSUPPORTED));
     }
     crate::audio::permissions::require_screen_recording(
-        matches!(source, AudioSource::System | AudioSource::Both),
+        matches!(source, AudioSource::System | AudioSource::Both)
+            && crate::audio::capture::system_capture_uses_screen_capture(),
         crate::audio::permissions::screen_capture_granted(),
     )
 }

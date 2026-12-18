@@ -33,8 +33,12 @@ pub fn missing_screen_recording_error() -> anyhow::Error {
 }
 
 /// Fail a system-audio session early when TCC would refuse the capture.
-pub fn require_screen_recording(needs_system_audio: bool, granted: bool) -> anyhow::Result<()> {
-    if needs_system_audio && !granted {
+///
+/// `uses_screen_capture` says which capture backend runs: the TCC grant
+/// only applies to ScreenCaptureKit. The CPAL loopback needs no grant, so
+/// a BlackHole session must keep working without one.
+pub fn require_screen_recording(uses_screen_capture: bool, granted: bool) -> anyhow::Result<()> {
+    if uses_screen_capture && !granted {
         return Err(missing_screen_recording_error());
     }
     Ok(())
@@ -64,18 +68,18 @@ mod tests {
     }
 
     #[test]
-    fn a_system_audio_session_without_the_grant_is_refused() {
+    fn a_screen_capture_session_without_the_grant_is_refused() {
         let err = require_screen_recording(true, false).expect_err("a missing grant must fail");
         assert!(err.to_string().contains(SCREEN_RECORDING_HELP));
     }
 
     #[test]
-    fn a_microphone_session_does_not_need_the_grant() {
-        require_screen_recording(false, false).expect("mic capture needs no screen permission");
+    fn a_loopback_session_does_not_need_the_grant() {
+        require_screen_recording(false, false).expect("a loopback capture needs no grant");
     }
 
     #[test]
-    fn a_system_audio_session_with_the_grant_is_allowed() {
+    fn a_screen_capture_session_with_the_grant_is_allowed() {
         require_screen_recording(true, true).expect("the grant must allow the session");
     }
 }
