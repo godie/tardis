@@ -43,6 +43,19 @@ update the mode docs at the top of that file, and update the table below.
 Modes exit on their own (a fixed window + drain) and must clean up CPAL
 streams on exit so they can be re-run.
 
+### Capture backend boundary
+
+Keep async calls and callbacks inside the capture backend. The runner
+pulls chunks through the existing synchronous capture interface.
+`LocalTranscriptionProvider` still blocks, and HTTP providers still use
+`reqwest::blocking`.
+
+For the macOS backend in [#143](https://github.com/godie/tardis/issues/143),
+prefer [`screencapturekit`](https://docs.rs/crate/screencapturekit/12.0.2)
+without its `async` feature. It provides blocking discovery, start and stop
+calls and delivers samples on a dispatch queue. Pass samples from the
+callback to the synchronous handle without a Rust executor.
+
 ## Validation matrix
 
 Run the row for every area the change touches. A change that spans areas runs
