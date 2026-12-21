@@ -3539,6 +3539,7 @@ name = "tardis"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core-graphics",
  "cpal",
  "ctrlc",
  "hound",

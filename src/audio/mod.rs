@@ -27,6 +27,7 @@ pub mod devices;
 pub mod endpoint;
 pub mod gate;
 pub mod mic;
+pub mod permissions;
 pub mod player;
 pub mod recorder;
 pub mod volume;
